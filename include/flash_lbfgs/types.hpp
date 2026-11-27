@@ -1,0 +1,89 @@
+// flash_lbfgs/types.hpp -- options, results and errors shared by both solvers.
+#pragma once
+
+#include <iosfwd>
+#include <stdexcept>
+#include <string>
+
+namespace flash_lbfgs {
+
+// Why a minimisation stopped.
+enum class Status : int {
+    Converged        = 0,  // ||grad f(x)||_inf <= Options::gtol
+    Stalled          = 1,  // f flat for Options::stall_patience consecutive iterations
+    MaxIterations    = 2,  // Options::max_iterations accepted steps were taken
+    LineSearchFailed = 3,  // no trial step met the Armijo condition
+};
+
+// "converged", "stalled", "max_iterations" or "line_search_failed".
+const char* to_string(Status status) noexcept;
+std::ostream& operator<<(std::ostream& os, Status status);
+
+// How Solver runs the two-loop recursion. Both give the same direction up to
+// floating-point summation order.
+enum class TwoLoop : int {
+    Auto        = 0,  // Cooperative when the device supports it, Fused otherwise
+    Cooperative = 1,  // one cooperative kernel per direction (falls back to Fused
+                      // where cooperative launch is unavailable)
+    Fused       = 2,  // one cuBLAS dot plus one fused update kernel per step
+};
+
+// Algorithm settings. The defaults are the ones massivora's plmDCA uses.
+struct Options {
+    // Number of (s, y) correction pairs kept, m. Memory is 2*m vectors.
+    int history = 8;
+
+    // Maximum number of accepted steps. 0 evaluates f once at x0 and stops.
+    int max_iterations = 100;
+
+    // Primary stopping rule: stop when ||grad f||_inf <= gtol. The infinity
+    // norm does not grow with the problem size, so one value transfers across
+    // problems of different dimension.
+    float gtol = 1e-3f;
+
+    // Stall safety net: an iteration is "flat" when
+    //     |f_prev - f| <= ftol * (|f| + 1),
+    // and stall_patience flat iterations in a row stop the run. It exists to
+    // stop runs that reached the noise floor of a single-precision objective.
+    // stall_patience <= 0 disables it.
+    float ftol = 1e-9f;
+    int   stall_patience = 5;
+
+    // Backtracking Armijo line search. The first iteration tries
+    // min(1, 1/||g||_inf), every later one the unit step; each failure
+    // multiplies the step by `backtrack`. The search fails after
+    // `max_linesearch` evaluations or once the step drops below `min_step`.
+    float armijo_c1      = 1e-4f;
+    float backtrack      = 0.5f;
+    int   max_linesearch = 10;
+    float min_step       = 1e-9f;
+
+    // Solver only; BatchedSolver always uses its own batched kernels.
+    TwoLoop two_loop = TwoLoop::Auto;
+};
+
+// Throws std::invalid_argument naming the first setting out of range.
+void validate(const Options& options);
+
+// Outcome of one minimisation.
+struct Result {
+    Status status      = Status::MaxIterations;
+    int    iterations  = 0;     // accepted steps
+    int    evaluations = 0;     // objective evaluations, the one at x0 included
+    float  f           = 0.0f;  // f at the returned point
+    float  grad_inf    = 0.0f;  // ||grad f||_inf at the returned point
+};
+
+// A CUDA or cuBLAS call failed. The message names the call.
+class Error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// The device could not provide the memory a solver needs.
+class OutOfMemory : public Error {
+public:
+    using Error::Error;
+};
+
+}  // namespace flash_lbfgs

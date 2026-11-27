@@ -1,0 +1,7 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(CUDAToolkit 11.0)
+
+include("${CMAKE_CURRENT_LIST_DIR}/flash_lbfgsTargets.cmake")
+check_required_components(flash_lbfgs)

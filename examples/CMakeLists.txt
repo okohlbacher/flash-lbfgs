@@ -1,0 +1,5 @@
+foreach(example rosenbrock batched_logistic)
+  add_executable(${example} ${example}.cu)
+  target_link_libraries(${example} PRIVATE flash_lbfgs::flash_lbfgs)
+  set_target_properties(${example} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endforeach()
