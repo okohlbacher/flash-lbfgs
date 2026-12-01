@@ -8,9 +8,3 @@ endif()
 add_executable(bench_minpack2 bench_minpack2.cu)
 target_link_libraries(bench_minpack2 PRIVATE flash_lbfgs::flash_lbfgs flash_lbfgs_minpack2)
 set_target_properties(bench_minpack2 PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-
-# flash-lbfgs against the original massivora code in tests/reference/
-add_executable(bench_reference bench_reference.cu)
-target_include_directories(bench_reference PRIVATE ${PROJECT_SOURCE_DIR}/tests)
-target_link_libraries(bench_reference PRIVATE flash_lbfgs::flash_lbfgs flash_lbfgs_minpack2 CUDA::cublas)
-set_target_properties(bench_reference PROPERTIES CUDA_RUNTIME_LIBRARY Shared)

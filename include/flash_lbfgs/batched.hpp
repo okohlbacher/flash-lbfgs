@@ -14,7 +14,8 @@
 // to 0 .. size-1, so the objective always sees a dense batch.
 //
 // Each problem follows the same algorithm as Solver, with the same Options;
-// only the summation order of the reductions differs.
+// only the summation order of the reductions differs (and, with
+// Options::fp16_history, the precision of the stored history).
 #pragma once
 
 #include <cuda_runtime_api.h>
@@ -29,15 +30,34 @@ namespace flash_lbfgs {
 // The most slots one BatchedSolver can have.
 constexpr int kMaxSlots = 64;
 
+#if defined(__CUDACC__)
+#define FLASH_LBFGS_HOST_DEVICE __host__ __device__
+#else
+#define FLASH_LBFGS_HOST_DEVICE
+#endif
+
+// The length of every vector row the solver hands out: n rounded up to a
+// multiple of 4 (see Batch). Callable from device code.
+FLASH_LBFGS_HOST_DEVICE constexpr int padded_size(int n) noexcept { return (n + 3) & ~3; }
+
 // The problems one callback works on: entry e is problem `problem[e]`, held in
-// slot `slot[e]`, whose vectors are row slot[e] of the (slots, n) arrays the
-// callback receives. Plain data, so it can be passed by value to a kernel
-// (blockIdx.y = e is the usual mapping).
+// slot `slot[e]`, and x[e] and g[e] point at its vectors on the device (which
+// vectors depends on the callback). Plain data, so it can be passed by value
+// to a kernel (blockIdx.y = e is the usual mapping).
+//
+// Each vector is a row of n floats, 16-byte aligned and followed by zeros up
+// to padded_size(n) floats. The padding may be read (it is zero) but never
+// written with anything else: the solver's vectorised kernels run over it.
+// Rows of different entries are not contiguous, and a problem's rows move
+// between rounds (the solver swaps buffers instead of copying vectors), so a
+// pointer is valid only for the callback it was handed to.
 struct Batch {
-    int n    = 0;               // dimension of every problem
-    int size = 0;               // entries
-    int slot[kMaxSlots];
-    int problem[kMaxSlots];
+    int    n    = 0;            // dimension of every problem
+    int    size = 0;            // entries
+    int    slot[kMaxSlots];
+    int    problem[kMaxSlots];
+    float* x[kMaxSlots];
+    float* g[kMaxSlots];        // null in initialize()
 };
 
 // What one solve() did.
@@ -53,34 +73,40 @@ struct BatchStats {
     double f_sum = 0.0;             // final f, summed over problems
 };
 
-// The objective and the problems' storage. x, g and f are the solver's
-// device arrays: x and g are (slots, n) row-major, f has one float per slot.
+// The objective and the problems' starting points and results. Only the
+// first n entries of a row belong to the problem; see Batch for the padding.
 class BatchObjective {
 public:
     virtual ~BatchObjective() = default;
 
-    // Write the starting point of each listed problem into row slot[e] of x.
-    // The default sets every listed row to zero.
-    virtual void initialize(const Batch& batch, float* x, cudaStream_t stream);
+    // Write the starting point of each listed problem into x[e]. The default
+    // writes zeros.
+    virtual void initialize(const Batch& batch, cudaStream_t stream);
 
-    // f and its gradient at row slot[e] of x, for every entry: write the
-    // gradient into the same row of g and f into f[slot[e]]. The entries are
-    // always the active slots 0 .. size-1 in order (slot[e] == e). Queue the
-    // work on `stream`; the solver synchronises it before reading f.
-    virtual void evaluate(const Batch& batch, const float* x, float* g, float* f,
-                          cudaStream_t stream) = 0;
+    // f and its gradient at x[e] (read-only), for every entry: write the
+    // gradient into g[e] and f into f[e] (device memory, one float per
+    // entry). The entries are always the active slots 0 .. size-1 in order
+    // (slot[e] == e). Queue the work on `stream`; the solver synchronises it
+    // before reading f.
+    virtual void evaluate(const Batch& batch, float* f, cudaStream_t stream) = 0;
 
-    // The listed problems have stopped: row slot[e] of x holds problem[e]'s
-    // last accepted point and results[e] (host memory, valid for the call) its
-    // outcome. Copy out what is needed before returning or on `stream`: the
-    // slot is reused right after.
-    virtual void finalize(const Batch& batch, const float* x, const Result* results,
-                          cudaStream_t stream) = 0;
+    // The listed problems have stopped: x[e] holds problem[e]'s last accepted
+    // point, g[e] the gradient there (both read-only), and results[e] (host
+    // memory, valid for the call) its outcome. Copy out what is needed before
+    // returning or on `stream`: the slot is reused right after.
+    virtual void finalize(const Batch& batch, const Result* results, cudaStream_t stream) = 0;
 
     // The problem in slot `from` now lives in slot `to` (compaction). Only an
     // objective that keeps per-slot state of its own needs this.
     virtual void move(int from, int to, cudaStream_t stream);
 };
+
+// For objectives that want the batch as one matrix -- one GEMM for every
+// entry, say -- rather than as separate rows. gather_x copies x[e] into row e
+// of the (batch.size, ld) row-major matrix `dst`; scatter_g copies row e of
+// `src` into g[e]. n floats per row, ld >= n; queued on `stream`.
+void gather_x(const Batch& batch, float* dst, int ld, cudaStream_t stream);
+void scatter_g(const Batch& batch, const float* src, int ld, cudaStream_t stream);
 
 class BatchedSolver {
 public:
@@ -120,9 +146,10 @@ public:
     const Options& options() const noexcept;
     cudaStream_t   stream() const noexcept;
 
-    // The (slots, n) search directions. Every two-loop step reads and
-    // rewrites them while streaming one history vector past, so they are the
-    // buffer worth keeping in L2 (cudaAccessPolicyWindow) when they fit.
+    // The search directions, (slots, padded_size(n)) contiguous. Every
+    // two-loop step reads and rewrites them while streaming one history
+    // vector past, so they are the buffer worth keeping in L2
+    // (cudaAccessPolicyWindow) when they fit.
     float* directions() const noexcept;
     size_t directions_bytes() const noexcept;
 

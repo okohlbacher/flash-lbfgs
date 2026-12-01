@@ -28,7 +28,7 @@ enum class TwoLoop : int {
     Fused       = 2,  // one cuBLAS dot plus one fused update kernel per step
 };
 
-// Algorithm settings. The defaults are the ones massivora's plmDCA uses.
+// Algorithm settings.
 struct Options {
     // Number of (s, y) correction pairs kept, m. Memory is 2*m vectors.
     int history = 8;
@@ -60,6 +60,14 @@ struct Options {
 
     // Solver only; BatchedSolver always uses its own batched kernels.
     TwoLoop two_loop = TwoLoop::Auto;
+
+    // BatchedSolver only (Solver rejects it): store the (s, y) correction
+    // pairs in IEEE half precision. That halves the history's memory and the
+    // traffic of the two-loop recursion, its largest cost on large problems,
+    // but rounds every pair to 11 significant bits. An approximation: the
+    // iterates differ from the float32 run by more than rounding noise, and a
+    // pair whose entries exceed the half range (65504) overflows.
+    bool fp16_history = false;
 };
 
 // Throws std::invalid_argument naming the first setting out of range.

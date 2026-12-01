@@ -54,7 +54,7 @@ Use it from CMake
 
 .. code-block:: cmake
 
-   find_package(flash_lbfgs 0.1 REQUIRED)     # add the prefix to CMAKE_PREFIX_PATH if needed
+   find_package(flash_lbfgs 0.1.1 REQUIRED)     # add the prefix to CMAKE_PREFIX_PATH if needed
    target_link_libraries(my_app PRIVATE flash_lbfgs::flash_lbfgs)
 
 **As a subproject.** As a subproject, flash-lbfgs builds no tests or
@@ -65,7 +65,7 @@ examples and generates no install rules.
    include(FetchContent)
    FetchContent_Declare(flash_lbfgs
      GIT_REPOSITORY https://github.com/okohlbacher/flash-lbfgs.git
-     GIT_TAG v0.1.0)
+     GIT_TAG v0.1.1)
    FetchContent_MakeAvailable(flash_lbfgs)
    target_link_libraries(my_app PRIVATE flash_lbfgs::flash_lbfgs)
 
@@ -150,20 +150,18 @@ their objectives are cheaper to evaluate together. You subclass
 .. code-block:: cpp
 
    struct MyProblems : flash_lbfgs::BatchObjective {
-       // f and the gradient of every active problem. x, g: (slots, n) device
-       // arrays; entry e of the batch is problem b.problem[e], stored in row
-       // b.slot[e] (always == e here). Write f into f[b.slot[e]].
-       void evaluate(const flash_lbfgs::Batch& b, const float* x, float* g, float* f,
-                     cudaStream_t s) override {
-           my_batched_kernel<<<dim3(blocks, b.size), 256, 0, s>>>(b, x, g, f);
+       // f and the gradient of every active problem. Entry e of the batch is
+       // problem b.problem[e]; b.x[e] and b.g[e] point at its point and
+       // gradient (device rows of n floats). Write f into f[e].
+       void evaluate(const flash_lbfgs::Batch& b, float* f, cudaStream_t s) override {
+           my_batched_kernel<<<dim3(blocks, b.size), 256, 0, s>>>(b, f);
        }
-       // A problem has finished: copy its solution out of row b.slot[e].
-       void finalize(const flash_lbfgs::Batch& b, const float* x,
-                     const flash_lbfgs::Result* results, cudaStream_t s) override {
+       // A problem has finished: copy its solution out of b.x[e].
+       void finalize(const flash_lbfgs::Batch& b, const flash_lbfgs::Result* results,
+                     cudaStream_t s) override {
            for (int e = 0; e < b.size; ++e)
-               cudaMemcpyAsync(solutions + (size_t)b.problem[e] * b.n,
-                               x + (size_t)b.slot[e] * b.n, b.n * sizeof(float),
-                               cudaMemcpyDeviceToDevice, s);
+               cudaMemcpyAsync(solutions + (size_t)b.problem[e] * b.n, b.x[e],
+                               b.n * sizeof(float), cudaMemcpyDeviceToDevice, s);
        }
        // initialize(): starting points; the default is zero.
    };
@@ -173,7 +171,8 @@ their objectives are cheaper to evaluate together. You subclass
    flash_lbfgs::BatchStats st = solver.solve(obj, /*problems=*/1000);
 
 ``Batch`` is plain data that fits in a kernel parameter, so it can be passed to
-your kernel by value. :doc:`Writing a batched objective <batched>` covers the
+your kernel by value. Each row is padded with zeros to a multiple of 4 floats;
+write only its first ``n``. :doc:`Writing a batched objective <batched>` covers the
 contract in detail. `examples/batched_logistic.cu <https://github.com/okohlbacher/flash-lbfgs/blob/main/examples/batched_logistic.cu>`_
 is a complete program that evaluates every active model with two cuBLAS GEMMs.
 

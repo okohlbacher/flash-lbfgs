@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.1
+
+Faster batched kernels for `BatchedSolver`, and the API change they need.
+
+- **API change.** A `BatchObjective` no longer receives (slots, n) arrays.
+  `Batch` carries a device pointer per entry, `x[e]` and `g[e]`, and the
+  callbacks lose their array parameters:
+  `initialize(batch, stream)`, `evaluate(batch, f, stream)` (f per entry,
+  `f[e]`), `finalize(batch, results, stream)`. `finalize` also gets the
+  gradient at each final point in `g[e]`. Port an objective by replacing
+  `x + slot[e] * n` with `x[e]`, likewise for `g`, and `f[slot[e]]` with `f[e]`.
+- Rows are padded with zeros to `padded_size(n)` (a multiple of 4) and
+  16-byte aligned. Objectives must leave the padding zero.
+- `gather_x` and `scatter_g` stack a batch's rows into one matrix and back,
+  for objectives that evaluate every entry with one GEMM.
+- Faster batched kernels: `float4` loads and stores; x and g in two banks
+  per slot, so accepting a step flips a bit instead of copying two vectors;
+  the trial point written by the last two-loop pass.
+- `Options::fp16_history` (`BatchedSolver` only, off by default): store the
+  correction pairs in half precision. Halves the history's memory and
+  traffic. An approximation.
+- Removed the numerics-pinning test (`test_reference`), the original code
+  it compared against (`tests/reference/`), its generator
+  (`tools/extract_reference.py`) and `bench_reference`: the test suite is
+  now independent of the code the library was extracted from.
+
 ## 0.1.0
 
 First release
@@ -12,5 +38,6 @@ First release
 - Caller-provided device and host workspaces, so a solver can be constructed
   without allocating anything.
 - Test suite: MINPACK-2 against float64 reference minima, unit tests,
-  numerics pinning against the original massivora code, optional Fortran
-  cross-check. Examples and a MINPACK-2 benchmark.
+  numerics pinning against the code the library was extracted from (removed
+  in 0.1.1), optional Fortran cross-check. Examples and a MINPACK-2
+  benchmark.

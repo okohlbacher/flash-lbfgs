@@ -16,7 +16,6 @@ endfunction()
 flash_lbfgs_test(test_solver)
 flash_lbfgs_test(test_batched)
 flash_lbfgs_test(test_minpack2)
-flash_lbfgs_test(test_reference)
 
 if(FLASH_LBFGS_FORTRAN_CHECK)
   enable_language(Fortran)

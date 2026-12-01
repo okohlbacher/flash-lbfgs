@@ -15,15 +15,14 @@ that their objectives can be evaluated together (`BatchedSolver`).
   on an H100, 2–6× less than the other GPU L-BFGS implementations we measured
   (see [Performance](https://flash-lbfgs.readthedocs.io/en/latest/performance.html)).
 - **Batched solving.** `BatchedSolver` keeps up to 64 problems in flight and
-  gives your objective all of their trial points at once, as rows of one
-  matrix. You can then evaluate them with one wide GEMM instead of 64 narrow
-  ones. Finished problems are retired and replaced by the next ones in the
-  queue, without stopping the others.
+  gives your objective all of their trial points at once, so it can evaluate
+  them with one wide GEMM instead of 64 narrow ones. Finished problems are
+  retired and replaced by the next ones in the queue, without stopping the
+  others. Its vector kernels move `float4`s and never copy a vector to accept
+  a step.
 - **Tested against MINPACK-2.** On the five large-scale unconstrained problems
   of the MINPACK-2 collection, every run reaches the float64 reference minimum
-  to 6–7 significant digits (worst relative error 1.2e-6). Numerics-pinning
-  tests hold the results bit for bit to the code the library was extracted
-  from.
+  to 6–7 significant digits (worst relative error 1.2e-6).
 
 ```cpp
 #include <flash_lbfgs/flash_lbfgs.hpp>
@@ -63,12 +62,12 @@ To use the library from your own CMake project, either install it and use
 `find_package`, or pull it in as a subproject:
 
 ```cmake
-find_package(flash_lbfgs 0.1 REQUIRED)               # an installed copy
+find_package(flash_lbfgs 0.1.1 REQUIRED)             # an installed copy
 # or
 include(FetchContent)
 FetchContent_Declare(flash_lbfgs
   GIT_REPOSITORY https://github.com/okohlbacher/flash-lbfgs.git
-  GIT_TAG v0.1.0)
+  GIT_TAG v0.1.1)
 FetchContent_MakeAvailable(flash_lbfgs)
 
 target_link_libraries(my_target PRIVATE flash_lbfgs::flash_lbfgs)
@@ -85,7 +84,7 @@ The public headers are plain C++17. They need only `cuda_runtime_api.h` and
 | [API reference](https://flash-lbfgs.readthedocs.io/en/latest/api.html) | every type and function, with the stream, memory and threading rules |
 | [The algorithm](https://flash-lbfgs.readthedocs.io/en/latest/algorithm.html) | exactly what the solvers compute, step by step, and how the batched solver schedules work |
 | [Writing a batched objective](https://flash-lbfgs.readthedocs.io/en/latest/batched.html) | the `BatchObjective` contract, kernel patterns, choosing the number of slots |
-| [Testing](https://flash-lbfgs.readthedocs.io/en/latest/testing.html) | the test suite: MINPACK-2, unit tests, numerics pinning, the Fortran cross-check |
+| [Testing](https://flash-lbfgs.readthedocs.io/en/latest/testing.html) | the test suite: MINPACK-2, unit tests, the Fortran cross-check |
 | [Performance](https://flash-lbfgs.readthedocs.io/en/latest/performance.html) | where the speed comes from, and measurements |
 
 ## Examples
@@ -95,16 +94,6 @@ The public headers are plain C++17. They need only `cuda_runtime_api.h` and
 - [`examples/batched_logistic.cu`](examples/batched_logistic.cu): 40
   one-vs-rest logistic regressions trained 16 at a time with
   `BatchedSolver`. The objective evaluates every active model with two GEMMs.
-
-## Origin
-
-flash-lbfgs was extracted from the GPU plmDCA optimiser of
-[massivora](https://github.com/KohlbacherLab/massivora), which still uses it
-for both of its plmDCA GPU paths: `Solver` for the per-site path, and
-`BatchedSolver` for the path that optimises many sites in lockstep. The
-test suite includes the original massivora code (`tests/reference/`) and
-requires the library to reproduce it bit for bit wherever the results are
-deterministic.
 
 ## License
 

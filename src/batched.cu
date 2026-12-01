@@ -7,9 +7,18 @@
 // produce their operands. Per round the host reads back the objective values
 // and, for slots starting an iteration, a few scalars of the two-loop.
 //
-// Per-slot vectors are rows of (slots, n) arrays. Kernels take a SlotTable by
-// value; blockIdx.y selects the entry, a grid-stride loop over blockIdx.x
-// covers its vector.
+// Per-slot vectors are rows of (slots, ld) arrays, ld = padded_size(n), the
+// padding held at zero, so the element-wise kernels move float4s: 16-byte
+// accesses keep more bytes in flight than scalar ones. Every op is
+// element-wise or a sum over elements, so a zero pad stays zero and adds
+// nothing to a dot product. x and the trial point live in two arrays, P0 and
+// P1, g and the trial gradient in Q0 and Q1; a slot's bank bit says which of
+// each pair holds the current point, and accepting a step flips the bit
+// instead of copying the trial vectors over the current ones.
+//
+// Kernels take a SlotTable by value; blockIdx.y selects the entry, a
+// grid-stride loop over blockIdx.x covers its vector.
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -36,7 +45,19 @@ struct SlotTable {
     int   problem[kMaxSlots];
     int   count  [kMaxSlots];  /* L-BFGS history length       */
     int   head   [kMaxSlots];  /* ring position of next write */
+    int   bank   [kMaxSlots];  /* which of P0/P1, Q0/Q1 holds x, g */
     float step   [kMaxSlots];  /* line-search step            */
+};
+
+/* The x and g banks. Row slot of X is the current point, of XT the trial
+ * point; likewise G and GT. */
+struct Banks {
+    float *P0, *P1, *Q0, *Q1;
+    int    ld;
+    __host__ __device__ float* X (const SlotTable& a, int e) const { return (a.bank[e] ? P1 : P0) + (size_t)a.slot[e] * ld; }
+    __host__ __device__ float* XT(const SlotTable& a, int e) const { return (a.bank[e] ? P0 : P1) + (size_t)a.slot[e] * ld; }
+    __host__ __device__ float* G (const SlotTable& a, int e) const { return (a.bank[e] ? Q1 : Q0) + (size_t)a.slot[e] * ld; }
+    __host__ __device__ float* GT(const SlotTable& a, int e) const { return (a.bank[e] ? Q0 : Q1) + (size_t)a.slot[e] * ld; }
 };
 
 /* =========================================================================
@@ -88,47 +109,90 @@ __device__ __forceinline__ void atomic_max_nonneg(float* addr, float v) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += gridDim.x * blockDim.x)
 
 /* =========================================================================
- * Batched L-BFGS vector ops
+ * float4 access
+ * =========================================================================*/
+__device__ __forceinline__ float4 ld4(const float* p, int i) {
+    return reinterpret_cast<const float4*>(p)[i];
+}
+__device__ __forceinline__ void st4(float* p, int i, float4 v) {
+    reinterpret_cast<float4*>(p)[i] = v;
+}
+/* History element: float, or __half with Options::fp16_history. sth4 returns
+ * the values actually stored, which the curvature sums then use. */
+__device__ __forceinline__ float4 ldh4(const __half* p, int i) {
+    const uint2 u = reinterpret_cast<const uint2*>(p)[i];
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ float4 sth4(__half* p, int i, float4 v) {
+    __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    uint2 u;
+    u.x = *reinterpret_cast<unsigned int*>(&a);
+    u.y = *reinterpret_cast<unsigned int*>(&b);
+    reinterpret_cast<uint2*>(p)[i] = u;
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    return make_float4(fa.x, fa.y, fb.x, fb.y);
+}
+__device__ __forceinline__ float4 ldh4(const float* p, int i) {
+    return reinterpret_cast<const float4*>(p)[i];
+}
+__device__ __forceinline__ float4 sth4(float* p, int i, float4 v) {
+    reinterpret_cast<float4*>(p)[i] = v;
+    return v;
+}
+
+__device__ __forceinline__ float dot4(float4 a, float4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+/* =========================================================================
+ * Batched L-BFGS vector ops (n4 = ld / 4 float4s per row)
  * =========================================================================*/
 
-/* row slot of dst = alpha * the same row of src. alpha = 1 commits g after a
- * problem's first evaluation and copies a starting point into the trial
- * point; alpha = -1 is the steepest-descent fallback dir = -g. */
-__global__ void k_scale_copy(SlotTable a, float* __restrict__ dst, const float* __restrict__ src,
-                             float alpha, int n) {
-    const size_t base = (size_t)a.slot[blockIdx.y] * n;
-    FLASH_GRID_STRIDE(i, n) dst[base + i] = alpha * src[base + i];
+/* The steepest-descent fallback dir = -g. */
+__global__ void k_neg_g(SlotTable a, Banks b, float* __restrict__ dir) {
+    const float* g = b.G(a, blockIdx.y);
+    float* d = dir + (size_t)a.slot[blockIdx.y] * b.ld;
+    FLASH_GRID_STRIDE(i, b.ld / 4) {
+        const float4 v = ld4(g, i);
+        st4(d, i, make_float4(-v.x, -v.y, -v.z, -v.w));
+    }
 }
 
 /* x_trial = x + step * dir */
-__global__ void k_trial(SlotTable a, float* __restrict__ xt, const float* __restrict__ x,
-                        const float* __restrict__ dir, int n) {
-    const size_t base = (size_t)a.slot[blockIdx.y] * n;
+__global__ void k_trial(SlotTable a, Banks b, const float* __restrict__ dir) {
+    const float* x = b.X(a, blockIdx.y);
+    float* xt = b.XT(a, blockIdx.y);
+    const float* d0 = dir + (size_t)a.slot[blockIdx.y] * b.ld;
     const float step = a.step[blockIdx.y];
-    FLASH_GRID_STRIDE(i, n) xt[base + i] = 1.0f * x[base + i] + step * dir[base + i];
+    FLASH_GRID_STRIDE(i, b.ld / 4) {
+        const float4 u = ld4(x, i), d = ld4(d0, i);
+        st4(xt, i, make_float4(u.x + step * d.x, u.y + step * d.y,
+                               u.z + step * d.z, u.w + step * d.w));
+    }
 }
 
 /* Accepted step, one pass: s_k = x_trial - x, y_k = g_trial - g into ring
- * slot head, commit x <- x_trial and g <- g_trial, and accumulate s.y, y.y
- * into acc[2s], acc[2s + 1] (zero on entry). */
-__global__ void k_accept(SlotTable a, float* __restrict__ x, const float* __restrict__ xt,
-                         float* __restrict__ g, const float* __restrict__ gt,
-                         float* __restrict__ sbuf, float* __restrict__ ybuf,
-                         float* __restrict__ acc, int n, int m) {
-    const int e = blockIdx.y, s = a.slot[e];
-    const size_t base = (size_t)s * n;
-    float* sv = sbuf + ((size_t)s * m + a.head[e]) * n;
-    float* yv = ybuf + ((size_t)s * m + a.head[e]) * n;
+ * slot head, and accumulate s.y, y.y into acc[2s], acc[2s + 1] (zero on
+ * entry). Runs on the bank from before the step; the caller commits
+ * x <- x_trial and g <- g_trial by flipping the slot's bank bit. */
+template <typename Hist>
+__global__ void k_accept(SlotTable a, Banks b, Hist* __restrict__ sbuf, Hist* __restrict__ ybuf,
+                         float* __restrict__ acc, int m) {
+    const int e = blockIdx.y, s = a.slot[e], ld = b.ld;
+    const float *x = b.X(a, e), *xt = b.XT(a, e), *g = b.G(a, e), *gt = b.GT(a, e);
+    Hist* sv = sbuf + ((size_t)s * m + a.head[e]) * ld;
+    Hist* yv = ybuf + ((size_t)s * m + a.head[e]) * ld;
     float lsy = 0.0f, lyy = 0.0f;
-    FLASH_GRID_STRIDE(i, n) {
-        const float xn = xt[base + i], gn = gt[base + i];
-        const float sd = xn - x[base + i], yd = gn - g[base + i];
-        sv[i] = sd;
-        yv[i] = yd;
-        x[base + i] = xn;
-        g[base + i] = gn;
-        lsy += sd * yd;
-        lyy += yd * yd;
+    FLASH_GRID_STRIDE(i, ld / 4) {
+        const float4 xn = ld4(xt, i), gn = ld4(gt, i);
+        const float4 xo = ld4(x, i),  go = ld4(g, i);
+        const float4 sd = make_float4(xn.x - xo.x, xn.y - xo.y, xn.z - xo.z, xn.w - xo.w);
+        const float4 yd = make_float4(gn.x - go.x, gn.y - go.y, gn.z - go.z, gn.w - go.w);
+        const float4 sr = sth4(sv, i, sd), yr = sth4(yv, i, yd);
+        lsy += dot4(sr, yr);
+        lyy += dot4(yr, yr);
     }
     lsy = block_sum(lsy);
     lyy = block_sum(lyy);
@@ -140,13 +204,15 @@ __global__ void k_accept(SlotTable a, float* __restrict__ x, const float* __rest
 
 /* ||g||_inf into ginf[s] (zero on entry), for the problems that stop where
  * it has not been measured: on the stall net or the iteration cap. */
-__global__ void k_ginf(SlotTable a, const float* __restrict__ g, float* __restrict__ ginf, int n) {
-    const int s = a.slot[blockIdx.y];
-    const float* gs = g + (size_t)s * n;
+__global__ void k_ginf(SlotTable a, Banks b, float* __restrict__ ginf) {
+    const float* gs = b.G(a, blockIdx.y);
     float lmax = 0.0f;
-    FLASH_GRID_STRIDE(i, n) lmax = fmaxf(lmax, fabsf(gs[i]));
+    FLASH_GRID_STRIDE(i, b.ld / 4) {
+        const float4 v = ld4(gs, i);
+        lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
     lmax = block_max(lmax);
-    if (threadIdx.x == 0) atomic_max_nonneg(&ginf[s], lmax);
+    if (threadIdx.x == 0) atomic_max_nonneg(&ginf[a.slot[blockIdx.y]], lmax);
 }
 
 /* rho = 1/(y.s) with the positive-curvature guard, and the initial-Hessian
@@ -172,35 +238,42 @@ __global__ void k_curvature(SlotTable a, float* __restrict__ acc,
  *   0 < t < c    q -= alpha_{t-1} y_s(t-1);    a1[t] = s_st.q
  *   t = c        r = gamma(q - alpha_{c-1} y_s(c-1)); a2[0] = y_t0.r
  *   c < t < 2c   r += (alpha - beta) s_t(j-1); a2[j] = y_tj.r   (j = t - c)
- *   t = 2c       r += (alpha - beta) s_t(c-1); g.d = g.r
+ *   t = 2c       r += (alpha - beta) s_t(c-1); g.d = g.r; x_trial = x + r
  * s_j (sigma) is the j-th newest pair, t_j (tau) = s_{c-1-j} the j-th oldest.
  * With c = 0 the single step t = 0 leaves dir = -g. Per-slot scratch sc
- * (2m + 3 floats): [a1 (m), a2 (m), g.g, ||g||_inf, g.d], zeroed before t = 0. */
-__global__ void k_twoloop(SlotTable a, int t, const float* __restrict__ g, float* __restrict__ dir,
-                          const float* __restrict__ sbuf, const float* __restrict__ ybuf,
+ * (2m + 3 floats): [a1 (m), a2 (m), g.g, ||g||_inf, g.d], zeroed before t = 0.
+ *
+ * The last pass also writes the trial point x + dir: with history the step
+ * is 1 (c > 0 implies an accepted step, after which every search starts from
+ * the unit step). A slot that then needs the -g fallback gets k_trial. */
+template <typename Hist>
+__global__ void k_twoloop(SlotTable a, Banks b, int t, float* __restrict__ dir,
+                          const Hist* __restrict__ sbuf, const Hist* __restrict__ ybuf,
                           const float* __restrict__ rho_hist, const float* __restrict__ gamma,
-                          float* __restrict__ scr, int n, int m) {
+                          float* __restrict__ scr, int m) {
     const int e = blockIdx.y, s = a.slot[e], c = a.count[e], h = a.head[e];
     if (t > 2 * c) return;
+    const int ld = b.ld, n4 = ld / 4;
 
-    const size_t base = (size_t)s * n;
-    const float* gs = g + base;
+    const size_t base = (size_t)s * ld;
+    const float* gs = b.G(a, e);
     float*       d  = dir + base;
     float*       sc = scr + (size_t)s * (2 * m + 3);
-    const float* S0 = sbuf + (size_t)s * m * n;
-    const float* Y0 = ybuf + (size_t)s * m * n;
+    const Hist* S0 = sbuf + (size_t)s * m * ld;
+    const Hist* Y0 = ybuf + (size_t)s * m * ld;
     const float* rh = rho_hist + (size_t)s * m;
     auto sigma = [&](int j) { return (h - 1 - j + 2 * m) % m; };
 
     if (t == 0) {
-        const float* sv = (c > 0) ? S0 + (size_t)sigma(0) * n : nullptr;
+        const Hist* sv = (c > 0) ? S0 + (size_t)sigma(0) * ld : nullptr;
         float l_dot = 0.0f, l_gg = 0.0f, l_max = 0.0f;
-        FLASH_GRID_STRIDE(i, n) {
-            const float gi = gs[i];
-            d[i] = -gi;
-            l_gg += gi * gi;
-            l_max = fmaxf(l_max, fabsf(gi));
-            if (c > 0) l_dot -= sv[i] * gi;
+        FLASH_GRID_STRIDE(i, n4) {
+            const float4 gi = ld4(gs, i);
+            st4(d, i, make_float4(-gi.x, -gi.y, -gi.z, -gi.w));
+            l_gg += dot4(gi, gi);
+            l_max = fmaxf(l_max, fmaxf(fmaxf(fabsf(gi.x), fabsf(gi.y)),
+                                       fmaxf(fabsf(gi.z), fabsf(gi.w))));
+            if (c > 0) l_dot -= dot4(ldh4(sv, i), gi);
         }
         l_dot = block_sum(l_dot);
         l_gg  = block_sum(l_gg);
@@ -218,35 +291,48 @@ __global__ void k_twoloop(SlotTable a, int t, const float* __restrict__ g, float
     if (t < c) {
         const int sp = sigma(t - 1);
         const float alpha = rh[sp] * sc[t - 1];
-        const float* yp = Y0 + (size_t)sp * n;
-        const float* sv = S0 + (size_t)sigma(t) * n;
-        FLASH_GRID_STRIDE(i, n) {
-            const float qv = d[i] - alpha * yp[i];
-            d[i] = qv;
-            l += sv[i] * qv;
+        const Hist* yp = Y0 + (size_t)sp * ld;
+        const Hist* sv = S0 + (size_t)sigma(t) * ld;
+        FLASH_GRID_STRIDE(i, n4) {
+            const float4 dv = ld4(d, i), y = ldh4(yp, i);
+            const float4 qv = make_float4(dv.x - alpha * y.x, dv.y - alpha * y.y,
+                                          dv.z - alpha * y.z, dv.w - alpha * y.w);
+            st4(d, i, qv);
+            l += dot4(ldh4(sv, i), qv);
         }
         out = &sc[t];
     } else if (t == c) {
         const int sp = sigma(c - 1);                 /* newest-last == oldest */
         const float alpha = rh[sp] * sc[c - 1];
         const float gm = gamma[s];
-        const float* yp = Y0 + (size_t)sp * n;
-        FLASH_GRID_STRIDE(i, n) {
-            const float rv = gm * (d[i] - alpha * yp[i]);
-            d[i] = rv;
-            l += yp[i] * rv;
+        const Hist* yp = Y0 + (size_t)sp * ld;
+        FLASH_GRID_STRIDE(i, n4) {
+            const float4 dv = ld4(d, i), y = ldh4(yp, i);
+            const float4 rv = make_float4(gm * (dv.x - alpha * y.x), gm * (dv.y - alpha * y.y),
+                                          gm * (dv.z - alpha * y.z), gm * (dv.w - alpha * y.w));
+            st4(d, i, rv);
+            l += dot4(y, rv);
         }
         out = &sc[m];
     } else {
         const int j  = t - c;                        /* 1 .. c */
         const int tp = sigma(c - j);                 /* tau_{j-1} */
         const float coef = rh[tp] * sc[c - j] - rh[tp] * sc[m + j - 1];
-        const float* sp = S0 + (size_t)tp * n;
-        const float* dv = (j < c) ? Y0 + (size_t)sigma(c - 1 - j) * n : gs;
-        FLASH_GRID_STRIDE(i, n) {
-            const float rv = d[i] + coef * sp[i];
-            d[i] = rv;
-            l += dv[i] * rv;
+        const Hist* sp = S0 + (size_t)tp * ld;
+        const Hist* dvh = (j < c) ? Y0 + (size_t)sigma(c - 1 - j) * ld : nullptr;
+        const bool fuse = (j == c);
+        const float* xs = fuse ? b.X(a, e) : nullptr;
+        float* xts = fuse ? b.XT(a, e) : nullptr;
+        FLASH_GRID_STRIDE(i, n4) {
+            const float4 d0 = ld4(d, i), sx = ldh4(sp, i);
+            const float4 rv = make_float4(d0.x + coef * sx.x, d0.y + coef * sx.y,
+                                          d0.z + coef * sx.z, d0.w + coef * sx.w);
+            st4(d, i, rv);
+            l += dot4(dvh ? ldh4(dvh, i) : ld4(gs, i), rv);
+            if (fuse) {
+                const float4 u = ld4(xs, i);
+                st4(xts, i, make_float4(u.x + rv.x, u.y + rv.y, u.z + rv.z, u.w + rv.w));
+            }
         }
         out = (j < c) ? &sc[m + j] : &sc[2 * m + 2];
     }
@@ -254,10 +340,23 @@ __global__ void k_twoloop(SlotTable a, int t, const float* __restrict__ g, float
     if (threadIdx.x == 0) atomicAdd(out, l);
 }
 
-/* The default starting point: zero. */
-__global__ void k_zero(Batch b, float* __restrict__ x) {
-    const size_t base = (size_t)b.slot[blockIdx.y] * b.n;
-    FLASH_GRID_STRIDE(i, b.n) x[base + i] = 0.0f;
+/* gather_x / scatter_g: row e of a (size, ld) matrix <-> the entry's row */
+__global__ void k_gather_x(Batch b, float* __restrict__ dst, int ld) {
+    const float* x = b.x[blockIdx.y];
+    float* d = dst + (size_t)blockIdx.y * ld;
+    FLASH_GRID_STRIDE(i, b.n) d[i] = x[i];
+}
+__global__ void k_scatter_g(Batch b, const float* __restrict__ src, int ld) {
+    const float* r = src + (size_t)blockIdx.y * ld;
+    float* g = b.g[blockIdx.y];
+    FLASH_GRID_STRIDE(i, b.n) g[i] = r[i];
+}
+
+/* The default starting point: zero, padding included. */
+__global__ void k_zero(Batch b) {
+    float* x = b.x[blockIdx.y];
+    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    FLASH_GRID_STRIDE(i, padded_size(b.n) / 4) st4(x, i, z);
 }
 
 struct SlotState {
@@ -266,29 +365,33 @@ struct SlotState {
     bool   ginf_known = false;
     Status status = Status::MaxIterations;
     int    iter = 0, ls = 0, stall = 0, head = 0, count = 0, evals = 0;
+    int    bank = 0;          /* see SlotTable::bank */
     float  step = 0.0f, f_cur = 0.0f, gtd = 0.0f, ginf = 0.0f;
 };
 
 /* The device buffers, carved from the workspace. */
 struct Buffers {
-    float *x = nullptr, *xt = nullptr, *g = nullptr, *gt = nullptr, *dir = nullptr;
-    float *sbuf = nullptr, *ybuf = nullptr, *rho = nullptr, *gamma = nullptr;
+    float *P0 = nullptr, *P1 = nullptr, *Q0 = nullptr, *Q1 = nullptr, *dir = nullptr;
+    void  *sbuf = nullptr, *ybuf = nullptr;   /* float, or __half with fp16_history */
+    float *rho = nullptr, *gamma = nullptr;
     float *acc = nullptr;     /* [s.y, y.y] per slot, zero between steps      */
     float *ginf = nullptr;    /* ||g||_inf per slot, measured on demand       */
     float *scr = nullptr;     /* two-loop scratch, 2m + 3 per slot            */
     float *f = nullptr;       /* objective per slot                           */
 };
 
-inline Buffers carve(Carver& c, int n, int S, int m) {
-    const size_t Sn = (size_t)S * n;
+inline size_t history_element(bool half) { return half ? sizeof(__half) : sizeof(float); }
+
+inline Buffers carve(Carver& c, int ld, int S, int m, bool half) {
+    const size_t Sn = (size_t)S * ld;
     Buffers b;
-    b.x     = c.take<float>(Sn);
-    b.xt    = c.take<float>(Sn);
-    b.g     = c.take<float>(Sn);
-    b.gt    = c.take<float>(Sn);
+    b.P0    = c.take<float>(Sn);      /* P0 .. dir first, contiguous but for */
+    b.P1    = c.take<float>(Sn);      /* alignment: zeroed in one memset     */
+    b.Q0    = c.take<float>(Sn);
+    b.Q1    = c.take<float>(Sn);
     b.dir   = c.take<float>(Sn);
-    b.sbuf  = c.take<float>(Sn * m);
-    b.ybuf  = c.take<float>(Sn * m);
+    b.sbuf  = c.take<char>(Sn * m * history_element(half));
+    b.ybuf  = c.take<char>(Sn * m * history_element(half));
     b.rho   = c.take<float>((size_t)S * m);
     b.gamma = c.take<float>((size_t)S);
     b.acc   = c.take<float>((size_t)2 * S);
@@ -307,26 +410,51 @@ using namespace detail;
 // BatchObjective defaults
 // ---------------------------------------------------------------------------
 
-void BatchObjective::initialize(const Batch& batch, float* x, cudaStream_t stream) {
+void BatchObjective::initialize(const Batch& batch, cudaStream_t stream) {
     if (batch.size <= 0) return;
-    const int blocks = std::max(1, std::min((batch.n + 1023) / 1024, 64));
-    k_zero<<<dim3(blocks, batch.size), kThreads, 0, stream>>>(batch, x);
+    const int blocks = std::max(1, std::min((padded_size(batch.n) + 4 * kThreads - 1) / (4 * kThreads), 64));
+    k_zero<<<dim3(blocks, batch.size), kThreads, 0, stream>>>(batch);
     FLASH_LAUNCHED();
 }
 
 void BatchObjective::move(int, int, cudaStream_t) {}
+
+namespace {
+dim3 row_grid(const Batch& b) {
+    return dim3(std::max(1, std::min((b.n + kThreads - 1) / kThreads, 64)), b.size);
+}
+void check_rows(const Batch& b, int ld, const char* what) {
+    if (ld < b.n)
+        throw std::invalid_argument(std::string("flash_lbfgs: ") + what + " needs ld >= n");
+}
+}  // namespace
+
+void gather_x(const Batch& batch, float* dst, int ld, cudaStream_t stream) {
+    check_rows(batch, ld, "gather_x");
+    if (batch.size <= 0) return;
+    k_gather_x<<<row_grid(batch), kThreads, 0, stream>>>(batch, dst, ld);
+    FLASH_LAUNCHED();
+}
+
+void scatter_g(const Batch& batch, const float* src, int ld, cudaStream_t stream) {
+    check_rows(batch, ld, "scatter_g");
+    if (batch.size <= 0) return;
+    k_scatter_g<<<row_grid(batch), kThreads, 0, stream>>>(batch, src, ld);
+    FLASH_LAUNCHED();
+}
 
 // ---------------------------------------------------------------------------
 // BatchedSolver
 // ---------------------------------------------------------------------------
 
 struct BatchedSolver::Impl {
-    int          n = 0, S = 0, m = 0;
+    int          n = 0, ld = 0, S = 0, m = 0;
     Options      opt;
     cudaStream_t stream = nullptr;
     int          num_sm = 1;
     std::unique_ptr<Workspace> ws_mem;
     Buffers      buf;
+    Banks        banks{};
     float*       h_mem = nullptr;   /* host read-back staging, host_floats()  */
     bool         own_host = false;
     float*       h_f = nullptr;     /* S objective values                     */
@@ -335,7 +463,7 @@ struct BatchedSolver::Impl {
     std::vector<SlotState> st;
 
     Impl(int n_, int S_, const Options& o, cudaStream_t s)
-        : n(n_), S(S_), m(o.history), opt(o), stream(s) {}
+        : n(n_), ld(padded_size(n_)), S(S_), m(o.history), opt(o), stream(s) {}
 
     ~Impl() {
         if (own_host && h_mem) {
@@ -351,7 +479,8 @@ struct BatchedSolver::Impl {
         if (workspace) ws_mem.reset(new Workspace(workspace, bytes, need));
         else           ws_mem.reset(new Workspace(need, stream));
         Carver c(ws_mem->get());
-        buf = carve(c, n, S, m);
+        buf = carve(c, ld, S, m, opt.fp16_history);
+        banks = Banks{buf.P0, buf.P1, buf.Q0, buf.Q1, ld};
         int dev = 0, v = 0;
         FLASH_CUDA(cudaGetDevice(&dev));
         FLASH_CUDA(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev));
@@ -375,7 +504,7 @@ struct BatchedSolver::Impl {
     int scr_width() const { return 2 * m + 3; }
 
     int vec_blocks(int entries) const {
-        const int want = (n + kThreads * 4 - 1) / (kThreads * 4);
+        const int want = (ld + kThreads * 4 - 1) / (kThreads * 4);
         const int cap  = std::max(1, (num_sm * 8) / std::max(1, entries));
         return std::max(1, std::min(want, cap));
     }
@@ -385,22 +514,24 @@ struct BatchedSolver::Impl {
         const SlotState& z = st[s];
         const int e = a.n++;
         a.slot[e] = s; a.problem[e] = z.problem; a.count[e] = z.count;
-        a.head[e] = z.head; a.step[e] = z.step;
+        a.head[e] = z.head; a.step[e] = z.step; a.bank[e] = z.bank;
     }
 
-    Batch batch(const SlotTable& a) const {
+    /* The objective's view of a table: the trial rows (initialize, evaluate)
+     * or the current ones (finalize). */
+    enum class Rows { Start, Trial, Current };
+    Batch batch(const SlotTable& a, Rows rows) const {
         Batch b;
         b.n = n;
         b.size = a.n;
-        for (int e = 0; e < a.n; ++e) { b.slot[e] = a.slot[e]; b.problem[e] = a.problem[e]; }
+        for (int e = 0; e < a.n; ++e) {
+            b.slot[e] = a.slot[e];
+            b.problem[e] = a.problem[e];
+            b.x[e] = (rows == Rows::Current) ? banks.X(a, e) : banks.XT(a, e);
+            b.g[e] = (rows == Rows::Current) ? banks.G(a, e)
+                   : (rows == Rows::Trial)   ? banks.GT(a, e) : nullptr;
+        }
         return b;
-    }
-
-    /* starting points: x from the objective, the first trial point = x */
-    void load(BatchObjective& obj, const SlotTable& la) {
-        obj.initialize(batch(la), buf.x, stream);
-        k_scale_copy<<<vec_grid(la), kThreads, 0, stream>>>(la, buf.xt, buf.x, 1.0f, n);
-        FLASH_LAUNCHED();
     }
 
     void finish(std::vector<int>& finished, int s, Status why) {
@@ -408,23 +539,33 @@ struct BatchedSolver::Impl {
         finished.push_back(s);
     }
 
+    template <typename Hist> void two_loop(const SlotTable& need_dir, int cmax);
     void move_slot(BatchObjective& obj, int src, int dst);
     BatchStats solve(BatchObjective& obj, int problems);
 };
 
+template <typename Hist>
+void BatchedSolver::Impl::two_loop(const SlotTable& need_dir, int cmax) {
+    for (int t = 0; t <= 2 * cmax; ++t)
+        k_twoloop<Hist><<<vec_grid(need_dir), kThreads, 0, stream>>>(
+            need_dir, banks, t, buf.dir, static_cast<const Hist*>(buf.sbuf),
+            static_cast<const Hist*>(buf.ybuf), buf.rho, buf.gamma, buf.scr, m);
+}
+
 /* Move an active slot's state into a free slot, so active slots stay
  * contiguous and the objective only spans live rows once the queue drains.
- * g_trial is not moved: the next evaluation overwrites it. */
+ * The bank bit moves with the state, so each row stays in its array; the
+ * trial gradient is not moved: the next evaluation overwrites it. */
 void BatchedSolver::Impl::move_slot(BatchObjective& obj, int src, int dst) {
-    const size_t v = (size_t)n * sizeof(float), h = (size_t)m * v;
-    float* vecs[] = {buf.x, buf.xt, buf.g, buf.dir};
+    const size_t v = (size_t)ld * sizeof(float);
+    const size_t h = (size_t)m * ld * history_element(opt.fp16_history);
+    const size_t so = (size_t)src * ld, d_o = (size_t)dst * ld;
+    float* vecs[] = {buf.P0, buf.P1, st[src].bank ? buf.Q1 : buf.Q0, buf.dir};
     for (float* p : vecs)
-        FLASH_CUDA(cudaMemcpyAsync(p + (size_t)dst * n, p + (size_t)src * n, v,
-                                   cudaMemcpyDeviceToDevice, stream));
-    FLASH_CUDA(cudaMemcpyAsync(buf.sbuf + (size_t)dst * m * n, buf.sbuf + (size_t)src * m * n, h,
-                               cudaMemcpyDeviceToDevice, stream));
-    FLASH_CUDA(cudaMemcpyAsync(buf.ybuf + (size_t)dst * m * n, buf.ybuf + (size_t)src * m * n, h,
-                               cudaMemcpyDeviceToDevice, stream));
+        FLASH_CUDA(cudaMemcpyAsync(p + d_o, p + so, v, cudaMemcpyDeviceToDevice, stream));
+    char *sb = static_cast<char*>(buf.sbuf), *yb = static_cast<char*>(buf.ybuf);
+    FLASH_CUDA(cudaMemcpyAsync(sb + dst * h, sb + src * h, h, cudaMemcpyDeviceToDevice, stream));
+    FLASH_CUDA(cudaMemcpyAsync(yb + dst * h, yb + src * h, h, cudaMemcpyDeviceToDevice, stream));
     FLASH_CUDA(cudaMemcpyAsync(buf.rho + dst * m, buf.rho + src * m, m * sizeof(float),
                                cudaMemcpyDeviceToDevice, stream));
     FLASH_CUDA(cudaMemcpyAsync(buf.gamma + dst, buf.gamma + src, sizeof(float),
@@ -441,7 +582,18 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
     if (problems == 0) return tally;
     const int sw = scr_width();
 
-    /* ---- Fill the slots with the first problems ---- */
+    /* Every row's padding must start at zero (and the objective never writes
+     * it). x, g, their trial banks and the directions sit first in the
+     * workspace; the gaps between them are alignment padding of its own. */
+    FLASH_CUDA(cudaMemsetAsync(buf.P0, 0,
+                               (size_t)(reinterpret_cast<char*>(buf.dir + (size_t)S * ld) -
+                                        reinterpret_cast<char*>(buf.P0)),
+                               stream));
+    /* the s.y, y.y sums start at zero; k_curvature re-zeroes what it reads */
+    FLASH_CUDA(cudaMemsetAsync(buf.acc, 0, (size_t)2 * S * sizeof(float), stream));
+
+    /* ---- Fill the slots with the first problems. A fresh slot's starting
+     * point goes into its trial row, which the first evaluation commits. ---- */
     st.assign(S, SlotState());
     int next = 0, n_active = 0;
     {
@@ -451,11 +603,8 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
             st[s].fresh = true;
             add(la, s);
         }
-        load(obj, la);
+        obj.initialize(batch(la, Rows::Start), stream);
     }
-
-    /* the s.y, y.y sums start at zero; k_curvature re-zeroes what it reads */
-    FLASH_CUDA(cudaMemsetAsync(buf.acc, 0, (size_t)2 * S * sizeof(float), stream));
 
     std::vector<int> finished;
     std::vector<Result> results;
@@ -464,7 +613,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         {
             SlotTable ev{};
             for (int s = 0; s < n_active; ++s) add(ev, s);
-            obj.evaluate(batch(ev), buf.xt, buf.gt, buf.f, stream);
+            obj.evaluate(batch(ev, Rows::Trial), buf.f, stream);
         }
         FLASH_CUDA(cudaMemcpyAsync(h_f, buf.f, (size_t)n_active * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream));
@@ -473,8 +622,11 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         ++tally.rounds;
         tally.evaluations += n_active;
 
-        /* ---- 2. Armijo test / first-evaluation bookkeeping, per slot ---- */
-        SlotTable commit{}, accept{}, need_dir{}, trial{}, unmeasured{};
+        /* ---- 2. Armijo test / first-evaluation bookkeeping, per slot. A
+         * table entry captures the bank at add(): accept is added before its
+         * flip (k_accept differences the old and the trial bank), everything
+         * after a flip sees the new one. ---- */
+        SlotTable accept{}, need_dir{}, trial{}, unmeasured{};
         finished.clear();
         for (int s = 0; s < n_active; ++s) {
             SlotState& z = st[s];
@@ -483,7 +635,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
             if (z.fresh) {
                 z.fresh = false;
                 z.f_cur = f;
-                add(commit, s);
+                z.bank ^= 1;                    /* commit x, g <- the trial rows */
                 if (opt.max_iterations <= 0) {
                     finish(finished, s, Status::MaxIterations);
                     add(unmeasured, s);
@@ -494,6 +646,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
             }
             if (f <= z.f_cur + opt.armijo_c1 * z.step * z.gtd) {
                 add(accept, s);                 /* writes ring slot z.head */
+                z.bank ^= 1;                    /* commit x <- x_trial, g <- g_trial */
                 z.head = (z.head + 1) % m;
                 if (z.count < m) ++z.count;
                 const float f_prev = z.f_cur;
@@ -521,11 +674,15 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
             }
         }
 
-        if (commit.n)
-            k_scale_copy<<<vec_grid(commit), kThreads, 0, stream>>>(commit, buf.g, buf.gt, 1.0f, n);
         if (accept.n) {
-            k_accept<<<vec_grid(accept), kThreads, 0, stream>>>(
-                accept, buf.x, buf.xt, buf.g, buf.gt, buf.sbuf, buf.ybuf, buf.acc, n, m);
+            if (opt.fp16_history)
+                k_accept<__half><<<vec_grid(accept), kThreads, 0, stream>>>(
+                    accept, banks, static_cast<__half*>(buf.sbuf), static_cast<__half*>(buf.ybuf),
+                    buf.acc, m);
+            else
+                k_accept<float><<<vec_grid(accept), kThreads, 0, stream>>>(
+                    accept, banks, static_cast<float*>(buf.sbuf), static_cast<float*>(buf.ybuf),
+                    buf.acc, m);
             k_curvature<<<1, kMaxSlots, 0, stream>>>(accept, buf.acc, buf.rho, buf.gamma, m);
         }
         /* ||g||_inf where it has not been measured at the final point (only in
@@ -533,21 +690,20 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         const bool need_ginf = unmeasured.n > 0;
         if (need_ginf) {
             FLASH_CUDA(cudaMemsetAsync(buf.ginf, 0, (size_t)S * sizeof(float), stream));
-            k_ginf<<<vec_grid(unmeasured), kThreads, 0, stream>>>(unmeasured, buf.g, buf.ginf, n);
+            k_ginf<<<vec_grid(unmeasured), kThreads, 0, stream>>>(unmeasured, banks, buf.ginf);
             FLASH_CUDA(cudaMemcpyAsync(h_ginf, buf.ginf, (size_t)n_active * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
         }
         bool ginf_synced = false;
 
-        /* ---- 3. New search direction for slots starting an iteration ---- */
+        /* ---- 3. New search direction for slots starting an iteration; with
+         * history its last pass also writes the trial point x + dir ---- */
         if (need_dir.n) {
             FLASH_CUDA(cudaMemsetAsync(buf.scr, 0, (size_t)S * sw * sizeof(float), stream));
             int cmax = 0;
             for (int e = 0; e < need_dir.n; ++e) cmax = std::max(cmax, need_dir.count[e]);
-            for (int t = 0; t <= 2 * cmax; ++t)
-                k_twoloop<<<vec_grid(need_dir), kThreads, 0, stream>>>(
-                    need_dir, t, buf.g, buf.dir, buf.sbuf, buf.ybuf, buf.rho, buf.gamma,
-                    buf.scr, n, m);
+            if (opt.fp16_history) two_loop<__half>(need_dir, cmax);
+            else                  two_loop<float>(need_dir, cmax);
             FLASH_CUDA(cudaMemcpyAsync(h_scr, buf.scr, (size_t)n_active * sw * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
             FLASH_LAUNCHED();
@@ -564,18 +720,18 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 z.ginf_known = true;
                 if (ginf <= opt.gtol) { finish(finished, s, Status::Converged); continue; }
                 float gtd = (z.count > 0) ? sc[2 * m + 2] : -gg;
-                if (!(gtd < 0.0f)) { add(fallback, s); gtd = -gg; }
+                const bool fb = !(gtd < 0.0f);
+                if (fb) { add(fallback, s); gtd = -gg; }
                 z.gtd  = gtd;
                 z.step = (z.iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
                 z.ls   = 0;
-                add(trial, s);
+                if (z.count == 0 || fb) add(trial, s);
             }
             if (fallback.n)
-                k_scale_copy<<<vec_grid(fallback), kThreads, 0, stream>>>(fallback, buf.dir, buf.g,
-                                                                          -1.0f, n);
+                k_neg_g<<<vec_grid(fallback), kThreads, 0, stream>>>(fallback, banks, buf.dir);
         }
         if (trial.n)
-            k_trial<<<vec_grid(trial), kThreads, 0, stream>>>(trial, buf.xt, buf.x, buf.dir, n);
+            k_trial<<<vec_grid(trial), kThreads, 0, stream>>>(trial, banks, buf.dir);
 
         /* ---- 4. Retire finished problems, refill from the queue, compact ---- */
         if (!finished.empty()) {
@@ -606,7 +762,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                     case Status::LineSearchFailed: ++tally.line_search_failed; break;
                 }
             }
-            obj.finalize(batch(done), buf.x, results.data(), stream);
+            obj.finalize(batch(done, Rows::Current), results.data(), stream);
             SlotTable la{};
             for (int s : finished) {
                 st[s] = SlotState();
@@ -616,7 +772,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                     add(la, s);
                 }
             }
-            if (la.n) load(obj, la);
+            if (la.n) obj.initialize(batch(la, Rows::Start), stream);
 
             int lo = 0, hi = n_active - 1;
             for (;;) {
@@ -642,10 +798,10 @@ size_t BatchedSolver::workspace_bytes(int n, int slots, const Options& options) 
     if (slots < 1 || slots > kMaxSlots)
         throw std::invalid_argument("flash_lbfgs: BatchedSolver needs 1 <= slots <= " +
                                     std::to_string(kMaxSlots));
-    if ((size_t)n * slots > (size_t)INT32_MAX)
-        throw std::invalid_argument("flash_lbfgs: slots * n exceeds the kernels' index range");
+    if (n > INT32_MAX - 3)
+        throw std::invalid_argument("flash_lbfgs: n exceeds the kernels' index range");
     Carver c;
-    carve(c, n, slots, options.history);
+    carve(c, padded_size(n), slots, options.history, options.fp16_history);
     return c.used();
 }
 
@@ -684,7 +840,7 @@ const Options& BatchedSolver::options() const noexcept { return impl_->opt; }
 cudaStream_t   BatchedSolver::stream() const noexcept { return impl_->stream; }
 float*         BatchedSolver::directions() const noexcept { return impl_->buf.dir; }
 size_t         BatchedSolver::directions_bytes() const noexcept {
-    return (size_t)impl_->S * impl_->n * sizeof(float);
+    return (size_t)impl_->S * impl_->ld * sizeof(float);
 }
 
 }  // namespace flash_lbfgs

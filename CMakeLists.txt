@@ -6,7 +6,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;86;90")
 endif()
 
-project(flash_lbfgs VERSION 0.1.0 LANGUAGES CXX CUDA
+project(flash_lbfgs VERSION 0.1.1 LANGUAGES CXX CUDA
         DESCRIPTION "L-BFGS on the GPU, for one problem or many in lockstep")
 
 include(GNUInstallDirs)

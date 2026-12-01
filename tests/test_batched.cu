@@ -1,8 +1,10 @@
 // test_batched.cu -- flash_lbfgs::BatchedSolver: agreement with Solver on a
 // mix of MINPACK-2 problems, the slot lifecycle (refill, compaction, move),
-// bookkeeping, edge cases.
+// the row layout (alignment, zero padding), the fp16 history, bookkeeping,
+// edge cases.
 #include <flash_lbfgs/flash_lbfgs.hpp>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -21,10 +23,12 @@ namespace {
 struct Minpack2Batch : BatchObjective {
     int n = 0;
     std::vector<minpack2::Problem<float>> probs;
-    std::vector<std::vector<float>> x_out;
+    std::vector<std::vector<float>> x_out, g_out;
     std::vector<Result> res;
     std::vector<int> finalized;
     bool dense = true;          // evaluate() always saw slots 0 .. size-1
+    bool aligned = true;        // every row 16-byte aligned
+    bool padding_zero = true;   // the rows' padding stayed zero
     int  max_size = 0;
     long evaluate_calls = 0;
 
@@ -32,28 +36,47 @@ struct Minpack2Batch : BatchObjective {
         for (auto& kp : set) probs.emplace_back(kp.first, nx, nx, kp.second);
         n = probs[0].n();
         x_out.resize(probs.size());
+        g_out.resize(probs.size());
         res.resize(probs.size());
         finalized.assign(probs.size(), 0);
     }
     int count() const { return (int)probs.size(); }
 
-    void initialize(const Batch& b, float* x, cudaStream_t s) override {
-        CHECK_EQ(b.n, n);
-        for (int e = 0; e < b.size; ++e) probs[b.problem[e]].start(x + (size_t)b.slot[e] * n, s);
+    void check_row(const float* p) {
+        if (reinterpret_cast<uintptr_t>(p) % 16 != 0) aligned = false;
     }
-    void evaluate(const Batch& b, const float* x, float* g, float* f, cudaStream_t s) override {
+    // the full padded row: the problem's n entries, then zeros
+    std::vector<float> take_row(const float* p, cudaStream_t s) {
+        std::vector<float> v = download(p, padded_size(n), s);
+        for (int i = n; i < padded_size(n); ++i)
+            if (v[i] != 0.0f) padding_zero = false;
+        v.resize(n);
+        return v;
+    }
+
+    void initialize(const Batch& b, cudaStream_t s) override {
+        CHECK_EQ(b.n, n);
+        for (int e = 0; e < b.size; ++e) {
+            check_row(b.x[e]);
+            CHECK(b.g[e] == nullptr);
+            probs[b.problem[e]].start(b.x[e], s);
+        }
+    }
+    void evaluate(const Batch& b, float* f, cudaStream_t s) override {
         ++evaluate_calls;
         max_size = std::max(max_size, b.size);
         for (int e = 0; e < b.size; ++e) {
             if (b.slot[e] != e) dense = false;
-            const size_t off = (size_t)b.slot[e] * n;
-            probs[b.problem[e]].fg(x + off, f + b.slot[e], g + off, s);
+            check_row(b.x[e]);
+            check_row(b.g[e]);
+            probs[b.problem[e]].fg(b.x[e], f + e, b.g[e], s);
         }
     }
-    void finalize(const Batch& b, const float* x, const Result* r, cudaStream_t s) override {
+    void finalize(const Batch& b, const Result* r, cudaStream_t s) override {
         for (int e = 0; e < b.size; ++e) {
             const int p = b.problem[e];
-            x_out[p] = download(x + (size_t)b.slot[e] * n, n, s);
+            x_out[p] = take_row(b.x[e], s);
+            g_out[p] = take_row(b.g[e], s);
             res[p] = r[e];
             ++finalized[p];
         }
@@ -97,6 +120,8 @@ void check_bookkeeping(const Minpack2Batch& obj, const BatchStats& st) {
     CHECK_EQ(st.line_search_failed, per_status[3]);
     CHECK_EQ(st.rounds, obj.evaluate_calls);
     CHECK(obj.dense);
+    CHECK(obj.aligned);
+    CHECK(obj.padding_zero);
 }
 
 }  // namespace
@@ -132,7 +157,10 @@ TEST(batched_matches_single_on_minpack2) {
                     to_string(rb.status), rb.iterations, rs.iterations, rb.f, rs.f, rel);
         CHECK(rs.status != Status::MaxIterations);
         CHECK_MSG(rel <= 1e-5, obj.probs[p].label() << ": " << rb.f << " vs " << rs.f);
-        CHECK(rb.grad_inf <= 1e-4f);
+        // Both solvers stall at the float32 floor, where |g|inf is noise: on
+        // DPJB at this size it reaches 2.6e-4 for either (over 12 runs; at
+        // n > 1024 the reductions are not run-to-run deterministic).
+        CHECK(rb.grad_inf <= 5e-4f);
     }
 }
 
@@ -166,8 +194,9 @@ TEST(batched_follows_single_over_a_short_horizon) {
 
 TEST(batched_results_describe_the_returned_points) {
     // Short runs, so problems stop on every rule; f and |g|inf in each Result
-    // must be those of the x handed to finalize().
-    Minpack2Batch obj(24, mixed_set());
+    // must be those of the x handed to finalize(), and the g handed with it
+    // the gradient there.
+    Minpack2Batch obj(23, mixed_set());
     Options o;
     o.max_iterations = 25;
     o.gtol = 5e-3f;
@@ -180,15 +209,17 @@ TEST(batched_results_describe_the_returned_points) {
     for (int p = 0; p < obj.count(); ++p) {
         x.upload(obj.x_out[p]);
         const float f = obj.probs[p](x.get(), g.get(), nullptr);
+        const std::vector<float> gh = g.download();
         CHECK_EQ(obj.res[p].f, f);
-        CHECK_EQ(obj.res[p].grad_inf, (float)max_abs(g.download()));
+        CHECK_EQ(obj.res[p].grad_inf, (float)max_abs(gh));
+        CHECK(bitwise_equal(obj.g_out[p], gh));
         if (obj.res[p].status == Status::MaxIterations) CHECK_EQ(obj.res[p].iterations, 25);
         if (obj.res[p].status == Status::Converged) CHECK(obj.res[p].grad_inf <= o.gtol);
     }
 }
 
 TEST(batched_zero_iterations) {
-    Minpack2Batch obj(16, mixed_set());
+    Minpack2Batch obj(15, mixed_set());
     Options o;
     o.max_iterations = 0;
     BatchedSolver solver(obj.n, 3, o);
@@ -265,6 +296,42 @@ TEST(batched_caller_workspace) {
     BatchedSolver borrowed(n, 4, o, nullptr, ws.get(), bytes);   // own host staging
     CHECK(borrowed.directions() != nullptr);
     CHECK_EQ(borrowed.directions_bytes(), (size_t)4 * n * sizeof(float));
+    CHECK_EQ(BatchedSolver(1023, 4, o).directions_bytes(), (size_t)4 * 1024 * sizeof(float));
+}
+
+TEST(batched_fp16_history) {
+    // An approximation: not the float32 iterates, but the same minima to
+    // within what rounding the history to half precision costs.
+    Options o;
+    o.gtol = 1e-4f;
+    o.max_iterations = 3000;
+    Options h = o;
+    h.fp16_history = true;
+    Minpack2Batch a(31, mixed_set()), b(31, mixed_set());
+    BatchedSolver(a.n, 5, o).solve(a, a.count());
+    const BatchStats st = BatchedSolver(b.n, 5, h).solve(b, b.count());
+    check_bookkeeping(b, st);
+    CHECK_EQ(st.max_iterations, 0);
+    double worst = 0;
+    bool any_differs = false;
+    for (int p = 0; p < a.count(); ++p) {
+        const double rel = std::fabs((double)a.res[p].f - b.res[p].f) /
+                           std::max(std::fabs((double)a.res[p].f), 0.1);
+        worst = std::max(worst, rel);
+        if (!bitwise_equal(a.x_out[p], b.x_out[p])) any_differs = true;
+    }
+    std::printf("    fp16 history vs float32: worst relative difference in f %.2e\n", worst);
+    CHECK(worst < 1e-4);
+    CHECK(any_differs);     // the option is in effect
+
+    // the s and y histories halve (each 256-byte aligned); the rest is the same
+    const size_t hist = (size_t)5 * o.history * padded_size(a.n);
+    auto aligned = [](size_t b) { return (b + 255) / 256 * 256; };
+    CHECK_EQ(BatchedSolver::workspace_bytes(a.n, 5, o) - BatchedSolver::workspace_bytes(a.n, 5, h),
+             2 * (aligned(hist * 4) - aligned(hist * 2)));
+    bool threw = false;
+    try { Solver bad(a.n, h); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
 }
 
 // ---------------------------------------------------------------------------
@@ -273,12 +340,11 @@ TEST(batched_caller_workspace) {
 // c_{p,i} = sin(p + i) differs per problem.
 // ---------------------------------------------------------------------------
 
-__global__ void k_batch_quadratic(Batch b, const float* __restrict__ x, float* __restrict__ g,
-                                  float* __restrict__ f) {
+__global__ void k_batch_quadratic(Batch b, float* __restrict__ f) {
     __shared__ double sh[256];
-    const int e = blockIdx.y, s = b.slot[e], p = b.problem[e];
-    const float* xs = x + (size_t)s * b.n;
-    float* gs = g + (size_t)s * b.n;
+    const int e = blockIdx.y, p = b.problem[e];
+    const float* xs = b.x[e];
+    float* gs = b.g[e];
     double acc = 0;
     for (int i = threadIdx.x; i < b.n; i += 256) {
         const float d = 1.0f + 0.01f * (float)i;
@@ -292,7 +358,7 @@ __global__ void k_batch_quadratic(Batch b, const float* __restrict__ x, float* _
         if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
         __syncthreads();
     }
-    if (threadIdx.x == 0) f[s] = (float)sh[0];
+    if (threadIdx.x == 0) f[e] = (float)sh[0];
 }
 
 struct QuadraticBatch : BatchObjective {
@@ -304,23 +370,23 @@ struct QuadraticBatch : BatchObjective {
     std::vector<char> seen;
     QuadraticBatch(int n_, int slots, int problems) : n(n_), owner(slots, -1), seen(problems, 0) {}
 
-    void initialize(const Batch& b, float* x, cudaStream_t s) override {
-        BatchObjective::initialize(b, x, s);
+    void initialize(const Batch& b, cudaStream_t s) override {
+        BatchObjective::initialize(b, s);
         for (int e = 0; e < b.size; ++e) owner[b.slot[e]] = b.problem[e];
     }
-    void evaluate(const Batch& b, const float* x, float* g, float* f, cudaStream_t s) override {
+    void evaluate(const Batch& b, float* f, cudaStream_t s) override {
         for (int e = 0; e < b.size; ++e) {
             if (owner[b.slot[e]] != b.problem[e]) owner_ok = false;
             if (!seen[b.problem[e]]) {   // first evaluation: the starting point
                 seen[b.problem[e]] = 1;
-                if (max_abs(download(x + (size_t)b.slot[e] * n, n, s)) != 0.0) started_at_zero = false;
+                if (max_abs(download(b.x[e], padded_size(n), s)) != 0.0) started_at_zero = false;
             }
         }
-        k_batch_quadratic<<<dim3(1, b.size), 256, 0, s>>>(b, x, g, f);
+        k_batch_quadratic<<<dim3(1, b.size), 256, 0, s>>>(b, f);
     }
-    void finalize(const Batch& b, const float* x, const Result*, cudaStream_t s) override {
+    void finalize(const Batch& b, const Result*, cudaStream_t s) override {
         for (int e = 0; e < b.size; ++e) {
-            solutions[b.problem[e]] = download(x + (size_t)b.slot[e] * n, n, s);
+            solutions[b.problem[e]] = download(b.x[e], n, s);
             owner[b.slot[e]] = -1;
         }
     }
@@ -331,7 +397,7 @@ struct QuadraticBatch : BatchObjective {
 };
 
 TEST(batched_fused_objective_and_move_hook) {
-    const int n = 300, slots = 7, P = 40;
+    const int n = 301, slots = 7, P = 40;
     QuadraticBatch obj(n, slots, P);
     Options o;
     o.gtol = 1e-5f;
@@ -348,13 +414,65 @@ TEST(batched_fused_objective_and_move_hook) {
     CHECK_MSG(worst < 1e-4, "max |x - x*| = " << worst);
 }
 
+// The same quadratic as one matrix: gather_x stacks the rows, a kernel works
+// on row e of the (size, n) matrices, scatter_g hands the gradients back.
+// Same arithmetic per entry, so the same bits as the row-wise version.
+__global__ void k_matrix_quadratic(Batch b, const float* __restrict__ X, float* __restrict__ G,
+                                   float* __restrict__ f) {
+    __shared__ double sh[256];
+    const int e = blockIdx.y, p = b.problem[e];
+    double acc = 0;
+    for (int i = threadIdx.x; i < b.n; i += 256) {
+        const float d = 1.0f + 0.01f * (float)i;
+        const float r = X[(size_t)e * b.n + i] - sinf((float)(p + i));
+        G[(size_t)e * b.n + i] = d * r;
+        acc += 0.5 * (double)d * r * r;
+    }
+    sh[threadIdx.x] = acc;
+    __syncthreads();
+    for (int k = 128; k > 0; k >>= 1) {
+        if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) f[e] = (float)sh[0];
+}
+
+struct MatrixQuadratic : QuadraticBatch {
+    DeviceVec<float> X, G;
+    MatrixQuadratic(int n_, int slots, int problems)
+        : QuadraticBatch(n_, slots, problems), X((size_t)slots * n_), G((size_t)slots * n_) {}
+    void evaluate(const Batch& b, float* f, cudaStream_t s) override {
+        gather_x(b, X.get(), n, s);
+        k_matrix_quadratic<<<dim3(1, b.size), 256, 0, s>>>(b, X.get(), G.get(), f);
+        scatter_g(b, G.get(), n, s);
+    }
+};
+
+TEST(batched_gather_scatter) {
+    const int n = 301, slots = 7, P = 40;
+    QuadraticBatch rows(n, slots, P);
+    MatrixQuadratic matrix(n, slots, P);
+    Options o;
+    o.gtol = 1e-5f;
+    const BatchStats a = BatchedSolver(n, slots, o).solve(rows, P);
+    const BatchStats b = BatchedSolver(n, slots, o).solve(matrix, P);
+    CHECK_EQ(a.rounds, b.rounds);
+    CHECK_EQ(b.converged, P);
+    for (int p = 0; p < P; ++p) CHECK(bitwise_equal(rows.solutions[p], matrix.solutions[p]));
+    bool threw = false;
+    Batch empty;
+    empty.n = 10;
+    try { gather_x(empty, nullptr, 9, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 TEST(batched_objective_exceptions_propagate) {
     struct Throwing : QuadraticBatch {
         using QuadraticBatch::QuadraticBatch;
         int calls = 0;
-        void evaluate(const Batch& b, const float* x, float* g, float* f, cudaStream_t s) override {
+        void evaluate(const Batch& b, float* f, cudaStream_t s) override {
             if (++calls == 4) throw std::runtime_error("boom");
-            QuadraticBatch::evaluate(b, x, g, f, s);
+            QuadraticBatch::evaluate(b, f, s);
         }
     } obj(64, 3, 10);
     BatchedSolver solver(64, 3);

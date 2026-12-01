@@ -131,16 +131,29 @@ the solver sizes from the occupancy API.
 |---|---|---|
 | evaluate | your objective | read f for all slots |
 | bookkeeping | none | Armijo test, history ring, stall counter, per slot |
-| accept | 1 kernel (s, y, $s \cdot y$, $y \cdot y$, commit x and g) + 1 ($\rho$, $\gamma$) | none |
-| new directions | $2c_{\max} + 1$ kernels, one per two-loop step | read $\lVert g \rVert_\infty$, $g \cdot g$, $g \cdot d$ per slot |
-| next trial points | 1 kernel | none |
+| accept | 1 kernel (s, y, $s \cdot y$, $y \cdot y$) + 1 ($\rho$, $\gamma$); x and g are committed by flipping a bank bit | none |
+| new directions | $2c_{\max} + 1$ kernels, one per two-loop step; the last also writes the trial point | read $\lVert g \rVert_\infty$, $g \cdot g$, $g \cdot d$ per slot |
+| next trial points | 1 kernel, only for backtracking, first-iteration and steepest-descent slots | none |
 
 The batched two-loop fuses each element-wise update with the next dot
 product: step t updates d with the coefficient from the previous dot and, in
 the same pass, accumulates the next dot. The recursion for c pairs is then
 $2c + 1$ passes over d. $\lVert g \rVert_\infty$, $g \cdot g$ and $g \cdot d$ come out of the first and last passes
 at no extra cost. Each launch covers every slot that needs a direction, and a
-slot with a shorter history simply idles in the later steps.
+slot with a shorter history simply idles in the later steps. With history the
+step starts at 1, so the last pass also writes the trial point $x + d$; only a
+slot whose direction then fails the descent test (and falls back to $-g$)
+gets a separate trial-point kernel.
+
+Every vector of a slot is a row padded with zeros to a multiple of 4 floats,
+and all of these kernels move `float4`s. A zero pad stays zero under every
+element-wise operation and adds nothing to a dot product. The current point
+and the trial point (and their gradients) live in two arrays each. A bank bit
+per slot says which array holds the current one, so accepting a step flips
+the bit instead of copying the trial vectors over the current ones. With
+`fp16_history` the $(s, y)$ rows are stored in half precision. Each pair's
+$s \cdot y$ and $y \cdot y$, and so $\rho$ and $\gamma$, are computed from the rounded
+values that are stored.
 
 ## The batched schedule
 
@@ -170,14 +183,15 @@ the same minimum (checked in `tests/test_batched.cu`).
 
 ## Numerical behaviour
 
-- **Precision.** Iterates, gradients, history and every reduction are float32.
+- **Precision.** Iterates, gradients, history and every reduction are float32
+  (except the history with `fp16_history`, an opt-in approximation).
   The library adds no extra precision and expects none from the objective,
   which may accumulate f in double if it wants (the MINPACK-2 test problems
   do).
 - **Reproducibility.** The order in which partial sums are combined is fixed
   for cuBLAS dots (the Fused path) and for any reduction done by a single
   block. Where blocks combine with atomics (the Cooperative path for n > 256,
-  the batched solver for n > 1024), the last bits of a dot product can change
+  the batched solver for padded n > 1024), the last bits of a dot product can change
   from run to run, and over many iterations so can the iterates. They do not
   change where they converge. Runs that must be bitwise reproducible should
   use `TwoLoop::Fused` (or small n) and a deterministic objective.

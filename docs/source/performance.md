@@ -33,11 +33,18 @@ launches and round trips as possible:
   available, the entire two-loop recursion is a single kernel whose dot
   products are grid-wide reductions separated by `grid.sync()`.
 - **No copies on acceptance.** An accepted step swaps the x/x_trial and
-  g/g_trial pointers rather than copying vectors.
+  g/g_trial pointers rather than copying vectors. `BatchedSolver` does the
+  same per problem with a bank bit, which is why its objective receives a
+  pointer per row instead of one matrix.
 - **Batched lockstep** (`BatchedSolver`). One launch covers the vector work of
   every problem in flight, the two-loop dot products are fused into the
-  passes that produce their operands ($2c + 1$ passes for c pairs), and the
-  objective can evaluate all problems together.
+  passes that produce their operands ($2c + 1$ passes for c pairs), the last
+  pass also writes the next trial point, and the objective can evaluate all
+  problems together.
+- **Vector-width memory access** (`BatchedSolver`). Rows are padded to a
+  multiple of 4 floats, so every batched vector kernel moves 16-byte
+  `float4`s, which keep more bytes in flight than scalar accesses. On an H100
+  this speeds up the bandwidth-bound passes by about 1.2×.
 
 ## Measurements
 
@@ -112,7 +119,3 @@ synchronisations per iteration, any other process's kernels on the same GPU
 add their time slices to every iteration: next to someone else's training
 job, the numbers grow 10–20×. A GPU that runs hot for minutes also throttles
 its clock, so compare runs made under the same conditions.
-
-`bench_reference`, built alongside it, is for changes to the library itself.
-It times the solvers against the original code kept in `tests/reference/`,
-alternating which runs first, and reports the median ratio of paired runs.

@@ -197,8 +197,7 @@ struct Buffers {
 
 /* How many blocks of the cooperative two-loop kernel stay co-resident on a
  * device (0: no cooperative launch). Queried once per device and process,
- * not per solver: applications such as massivora build a solver per
- * problem. */
+ * not per solver: an application may build a solver per problem. */
 int coop_max_blocks(int dev) {
     static std::mutex mu;
     static std::map<int, int> cache;
@@ -547,6 +546,8 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
 size_t Solver::workspace_bytes(int n, const Options& options) {
     validate(options);
     if (n < 1) throw std::invalid_argument("flash_lbfgs: Solver needs n >= 1");
+    if (options.fp16_history)
+        throw std::invalid_argument("flash_lbfgs: Options::fp16_history is BatchedSolver only");
     Carver c;
     carve(c, n, options.history);
     return c.used();

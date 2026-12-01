@@ -40,6 +40,7 @@ struct Options {
     int     max_linesearch = 10;
     float   min_step       = 1e-9f;
     TwoLoop two_loop       = TwoLoop::Auto;
+    bool    fp16_history   = false;
 };
 void validate(const Options&);   // throws std::invalid_argument
 ```
@@ -56,6 +57,7 @@ void validate(const Options&);   // throws std::invalid_argument
 | `max_linesearch` | objective evaluations per line search | $\ge 1$ |
 | `min_step` | the line search gives up once $\alpha$ falls below this | $\ge 0$ |
 | `two_loop` | `Solver` only: `Auto`, `Cooperative` or `Fused` (below) | |
+| `fp16_history` | `BatchedSolver` only: keep the $(s, y)$ pairs in IEEE half precision (below) | `Solver` rejects `true` |
 
 $\lVert \nabla f \rVert_\infty$ does not grow
 with the dimension, so a `gtol` calibrated on one problem carries over to
@@ -63,6 +65,13 @@ larger ones. With a single-precision objective, values of `gtol` below about
 $10^{-5}$ × (the gradient's scale) are usually below the noise floor. Such runs end
 `Stalled` or `LineSearchFailed`, at the minimum as well as float allows.
 [The algorithm](algorithm.md) defines each rule exactly.
+
+`fp16_history` halves the history's memory and the bytes every step of the
+two-loop recursion streams, the largest cost of a round once the problems are
+large. It is an approximation, not a faster way to compute the same thing:
+each pair is rounded to 11 significant bits before it is used, the iterates
+leave the float32 ones after the first stored pair, and entries beyond
+$\pm 65504$ overflow. Validate it on your problems before relying on it.
 
 `TwoLoop` selects how `Solver` computes the search direction:
 
@@ -191,7 +200,9 @@ public:
 **Construction.** A solver for problems of dimension `n`, at most `slots`
 ($1 \dots 64$) of them in flight. `options.two_loop` is ignored: the batched solver
 has its own fused kernels. The device workspace is about
-$(5 + 2m) \cdot \text{slots} \cdot n \cdot 4$ bytes. The host workspace is a few KiB of page-locked
+$(5 + 2m) \cdot \text{slots} \cdot n' \cdot 4$ bytes, where $n'$ = `padded_size(n)` is $n$
+rounded up to a multiple of 4 (with `fp16_history`, $(5 + m) \cdot \text{slots} \cdot n' \cdot 4$).
+The host workspace is a few KiB of page-locked
 memory for the per-round read-backs. If you don't provide it, the solver
 allocates its own with `cudaHostAlloc`. Allocating page-locked memory
 synchronises the device, so an application that constructs solvers often
@@ -203,7 +214,7 @@ once every one has been finalised and the stream is idle. Each problem is run
 with the same algorithm and `Options` as `Solver`. The objective sees each
 problem through its slot: see below. A solver can `solve` any number of times.
 
-**`directions()`** is the (slots, n) search-direction matrix. Every step of
+**`directions()`** is the (slots, `padded_size(n)`) search-direction matrix. Every step of
 the two-loop recursion reads and rewrites it, so when it fits it is the
 buffer worth pinning in L2 with a `cudaAccessPolicyWindow` on the solver's
 stream. It is valid for the solver's lifetime.
@@ -211,39 +222,60 @@ stream. It is valid for the solver's lifetime.
 ## BatchObjective and Batch
 
 ```cpp
+constexpr int padded_size(int n);   // n rounded up to a multiple of 4; host and device
+
 struct Batch {
-    int n;                    // dimension of every problem
-    int size;                 // entries
-    int slot[kMaxSlots];      // entry e works on row slot[e] ...
-    int problem[kMaxSlots];   // ... which holds problem problem[e]
+    int    n;                    // dimension of every problem
+    int    size;                 // entries
+    int    slot[kMaxSlots];      // entry e is held in slot slot[e] ...
+    int    problem[kMaxSlots];   // ... and is problem problem[e]
+    float* x[kMaxSlots];         // its point (device)
+    float* g[kMaxSlots];         // its gradient (device; null in initialize)
 };
 
 class BatchObjective {
 public:
-    virtual void initialize(const Batch&, float* x, cudaStream_t);
-    virtual void evaluate(const Batch&, const float* x, float* g, float* f, cudaStream_t) = 0;
-    virtual void finalize(const Batch&, const float* x, const Result* results, cudaStream_t) = 0;
+    virtual void initialize(const Batch&, cudaStream_t);
+    virtual void evaluate(const Batch&, float* f, cudaStream_t) = 0;
+    virtual void finalize(const Batch&, const Result* results, cudaStream_t) = 0;
     virtual void move(int from, int to, cudaStream_t);
 };
+
+void gather_x(const Batch&, float* dst, int ld, cudaStream_t);         // x[e] -> row e of dst
+void scatter_g(const Batch&, const float* src, int ld, cudaStream_t);  // row e of src -> g[e]
 ```
 
-The solver keeps one row per slot in each of its (slots, n) arrays. A callback
-receives the arrays it needs and a `Batch` listing the entries to work on.
-Entry `e` refers to row `slot[e]`, which holds problem `problem[e]`. `Batch`
-is trivially copyable and fits a kernel parameter, so pass it to your kernels
-by value.
+A callback receives a `Batch` listing the entries to work on. Entry `e` is
+problem `problem[e]`, held in slot `slot[e]`, and `x[e]` and `g[e]` point at
+its vectors. `Batch` is trivially copyable and fits a kernel parameter, so
+pass it to your kernels by value.
+
+**Rows.** Each vector is a row of `n` floats, 16-byte aligned and followed by
+zeros up to `padded_size(n)` floats. Read the padding if that is convenient
+(it is zero), but never write anything other than zero into it: the solver's
+vectorised kernels run over it, and a nonzero pad corrupts every dot product
+of that problem. Rows of different entries are not contiguous, and a
+problem's rows change from round to round (the solver swaps buffers rather
+than copying vectors), so a pointer is valid only during the callback that
+received it.
 
 | callback | when | what to do |
 |---|---|---|
-| `initialize(b, x, s)` | a problem enters a slot | write its starting point into row `slot[e]` of `x`. The default writes zeros. |
-| `evaluate(b, x, g, f, s)` | once per round | for every entry, write $\nabla f$ at row `slot[e]` of `x` into the same row of `g`, and f into `f[slot[e]]`. The entries are always the active slots `0 … size−1` in order (`slot[e] == e`), so the batch is dense. |
-| `finalize(b, x, results, s)` | problems have stopped | row `slot[e]` of `x` is problem `problem[e]`'s solution and `results[e]` (host memory, valid during the call) its outcome. Copy out what you need: the slot is reused right after. |
+| `initialize(b, s)` | a problem enters a slot | write its starting point into `x[e]`. The default writes zeros. |
+| `evaluate(b, f, s)` | once per round | for every entry, write $\nabla f$ at `x[e]` into `g[e]`, and f into `f[e]` (device memory). `x[e]` is read-only. The entries are always the active slots `0 … size−1` in order (`slot[e] == e`), so the batch is dense. |
+| `finalize(b, results, s)` | problems have stopped | `x[e]` is problem `problem[e]`'s solution, `g[e]` the gradient there (both read-only), and `results[e]` (host memory, valid during the call) its outcome. Copy out what you need: the slot is reused right after. |
 | `move(from, to, s)` | compaction | the problem in slot `from` now lives in slot `to`. Only an objective with per-slot state of its own needs this. The default does nothing. |
 
 Queue the work of every callback on the stream passed in. The solver
 synchronises that stream before it reads `f`. Per-problem data should be
 indexed by `problem[e]`, per-slot scratch by `slot[e]`.
-[Writing a batched objective](batched.md) has patterns and pitfalls.
+
+**`gather_x` / `scatter_g`** are for objectives that want the batch as one
+matrix, typically for one GEMM over every entry: `gather_x` copies each `x[e]`
+into row `e` of the (size, ld) row-major matrix `dst`, `scatter_g` copies row
+`e` of `src` into `g[e]`. Both copy `n` floats per row ($\text{ld} \ge n$) on the
+given stream. [Writing a batched objective](batched.md) has patterns and
+pitfalls.
 
 ## BatchStats
 
@@ -282,13 +314,14 @@ is how well the batch was used.
   paths (the tests check this).
 - **Determinism.** `Solver` with `TwoLoop::Fused` is bitwise reproducible run
   to run for a deterministic objective. So is `TwoLoop::Cooperative` when
-  $n \le 256$, and `BatchedSolver` when $n \le 1024$. Above those sizes the reductions
+  $n \le 256$, and `BatchedSolver` when `padded_size(n)` $\le 1024$, with or without
+  `fp16_history`. Above those sizes the reductions
   combine per-block partial sums with atomics, so the order of the final
   additions, and with it the last bits, varies from run to run.
 
 ## Version
 
 ```cpp
-#define FLASH_LBFGS_VERSION_STRING "0.1.0"   // and _MAJOR, _MINOR, _PATCH
+#define FLASH_LBFGS_VERSION_STRING "0.1.1"   // and _MAJOR, _MINOR, _PATCH
 const char* version() noexcept;               // of the library actually linked
 ```

@@ -9,9 +9,11 @@
 // of 1e-4 is well above what float32 can resolve.
 //
 // The point of the batched solver: all active models are evaluated together.
-// Their weight vectors are the rows of a (slots, d) matrix, so the scores of
-// every model on every sample are one GEMM, Z = W A^T, instead of one GEMV per
-// model -- the feature matrix is read once per round, not once per model.
+// gather_x stacks their weight vectors into a (size, d) matrix W, so the
+// scores of every model on every sample are one GEMM, Z = W A^T, instead of
+// one GEMV per model -- the feature matrix is read once per round, not once
+// per model. The gradients come out as one matrix too, and scatter_g hands
+// them back.
 #include <cublas_v2.h>
 #include <flash_lbfgs/flash_lbfgs.hpp>
 
@@ -22,18 +24,18 @@
 
 using flash_lbfgs::Batch;
 
-// Per entry e (blockIdx.y): turn the scores Z[slot, :] into the mean loss and
-// the residuals R[slot, i] = -y sigma(-y z) / m that the gradient GEMM consumes.
+// Per entry e (blockIdx.y): turn the scores Z[e, :] into the mean loss and
+// the residuals R[e, i] = -y sigma(-y z) / m that the gradient GEMM consumes.
 __global__ void k_loss(Batch b, const float* __restrict__ Z, const int* __restrict__ label,
                        float* __restrict__ R, float* __restrict__ f, int m) {
     __shared__ float sh[256];
-    const int s = b.slot[blockIdx.y], c = b.problem[blockIdx.y];
+    const int e = blockIdx.y, c = b.problem[e];
     float acc = 0.0f;
     for (int i = threadIdx.x; i < m; i += blockDim.x) {
         const float y = (label[i] == c) ? 1.0f : -1.0f;
-        const float t = -y * Z[(size_t)s * m + i];
+        const float t = -y * Z[(size_t)e * m + i];
         acc += (t > 0.0f) ? t + log1pf(expf(-t)) : log1pf(expf(t));   // log(1 + e^t)
-        R[(size_t)s * m + i] = -y / (1.0f + expf(-t)) / (float)m;
+        R[(size_t)e * m + i] = -y / (1.0f + expf(-t)) / (float)m;
     }
     sh[threadIdx.x] = acc;
     __syncthreads();
@@ -41,19 +43,20 @@ __global__ void k_loss(Batch b, const float* __restrict__ Z, const int* __restri
         if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
         __syncthreads();
     }
-    if (threadIdx.x == 0) f[s] = sh[0] / (float)m;
+    if (threadIdx.x == 0) f[e] = sh[0] / (float)m;
 }
 
-// Add the regulariser: f += lambda/2 |w|^2, g += lambda w.
-__global__ void k_l2(Batch b, const float* __restrict__ W, float* __restrict__ G,
-                     float* __restrict__ f, float lambda) {
+// Add the regulariser, on each entry's own rows: f += lambda/2 |w|^2,
+// g += lambda w.
+__global__ void k_l2(Batch b, float* __restrict__ f, float lambda) {
     __shared__ float sh[256];
-    const int s = b.slot[blockIdx.y];
+    const int e = blockIdx.y;
+    const float* w = b.x[e];
+    float* g = b.g[e];
     float acc = 0.0f;
     for (int j = threadIdx.x; j < b.n; j += blockDim.x) {
-        const float w = W[(size_t)s * b.n + j];
-        G[(size_t)s * b.n + j] += lambda * w;
-        acc += w * w;
+        g[j] += lambda * w[j];
+        acc += w[j] * w[j];
     }
     sh[threadIdx.x] = acc;
     __syncthreads();
@@ -61,13 +64,15 @@ __global__ void k_l2(Batch b, const float* __restrict__ W, float* __restrict__ G
         if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
         __syncthreads();
     }
-    if (threadIdx.x == 0) f[s] += 0.5f * lambda * sh[0];
+    if (threadIdx.x == 0) f[e] += 0.5f * lambda * sh[0];
 }
 
 struct OneVsRest : flash_lbfgs::BatchObjective {
     cublasHandle_t handle;
     const float* A;        // (m, d) features, row-major
     const int*   label;    // (m,)
+    float*       W;        // (slots, d) the active models, stacked
+    float*       G;        // (slots, d) their gradients
     float*       Z;        // (slots, m) scores
     float*       R;        // (slots, m) residuals
     int          m, d;
@@ -75,25 +80,24 @@ struct OneVsRest : flash_lbfgs::BatchObjective {
     std::vector<std::vector<float>> weights;   // the fitted models
     std::vector<flash_lbfgs::Result> results;
 
-    void evaluate(const Batch& b, const float* W, float* G, float* f, cudaStream_t s) override {
-        // Rows 0 .. b.size-1 of W are the active models (slot e == entry e).
+    void evaluate(const Batch& b, float* f, cudaStream_t s) override {
         const float one = 1.0f, zero = 0.0f;
         cublasSetStream(handle, s);
+        flash_lbfgs::gather_x(b, W, d, s);          // row e of W = model of entry e
         // Z (size x m) = W (size x d) A^T  -- column-major: Z^T = A W^T
         cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, b.size, d, &one, A, d, W, d, &zero, Z, m);
         k_loss<<<dim3(1, b.size), 256, 0, s>>>(b, Z, label, R, f, m);
         // G (size x d) = R (size x m) A  -- column-major: G^T = A^T R^T
         cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, b.size, m, &one, A, d, R, m, &zero, G, d);
-        k_l2<<<dim3(1, b.size), 256, 0, s>>>(b, W, G, f, lambda);
+        flash_lbfgs::scatter_g(b, G, d, s);
+        k_l2<<<dim3(1, b.size), 256, 0, s>>>(b, f, lambda);
     }
 
-    void finalize(const Batch& b, const float* W, const flash_lbfgs::Result* r,
-                  cudaStream_t s) override {
+    void finalize(const Batch& b, const flash_lbfgs::Result* r, cudaStream_t s) override {
         for (int e = 0; e < b.size; ++e) {
             std::vector<float>& w = weights[b.problem[e]];
             w.resize(d);
-            cudaMemcpyAsync(w.data(), W + (size_t)b.slot[e] * d, d * sizeof(float),
-                            cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(w.data(), b.x[e], d * sizeof(float), cudaMemcpyDeviceToHost, s);
             results[b.problem[e]] = r[e];
         }
         cudaStreamSynchronize(s);
@@ -121,16 +125,18 @@ int main() {
     obj.weights.resize(classes);
     obj.results.resize(classes);
     cublasCreate(&obj.handle);
-    float *dA, *dZ, *dR;
+    float *dA, *dW, *dG, *dZ, *dR;
     int* dlabel;
     cudaMalloc(&dA, A.size() * sizeof(float));
     cudaMalloc(&dlabel, m * sizeof(int));
+    cudaMalloc(&dW, (size_t)slots * d * sizeof(float));
+    cudaMalloc(&dG, (size_t)slots * d * sizeof(float));
     cudaMalloc(&dZ, (size_t)slots * m * sizeof(float));
     cudaMalloc(&dR, (size_t)slots * m * sizeof(float));
     cudaMemcpy(dA, A.data(), A.size() * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(dlabel, label.data(), m * sizeof(int), cudaMemcpyHostToDevice);
     cudaDeviceSynchronize();
-    obj.A = dA; obj.label = dlabel; obj.Z = dZ; obj.R = dR;
+    obj.A = dA; obj.label = dlabel; obj.W = dW; obj.G = dG; obj.Z = dZ; obj.R = dR;
 
     flash_lbfgs::Options opt;
     opt.gtol = 1e-4f;
@@ -159,7 +165,7 @@ int main() {
                 obj.results[0].f);
     std::printf("training accuracy %.1f%%\n", 100.0 * correct / m);
 
-    cudaFree(dA); cudaFree(dlabel); cudaFree(dZ); cudaFree(dR);
+    cudaFree(dA); cudaFree(dlabel); cudaFree(dW); cudaFree(dG); cudaFree(dZ); cudaFree(dR);
     cublasDestroy(obj.handle);
     return st.converged == classes ? 0 : 1;
 }

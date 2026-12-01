@@ -358,7 +358,8 @@ TEST(objective_exceptions_propagate) {
 
 TEST(concurrent_solvers_on_separate_streams) {
     // Several threads, each with its own stream, solver and objective -- the
-    // way massivora runs sites. Results must equal the sequential ones.
+    // way an application runs many independent problems on one GPU. Results
+    // must equal the sequential ones.
     const int T = 4;
     Options o;
     o.two_loop = TwoLoop::Fused;
