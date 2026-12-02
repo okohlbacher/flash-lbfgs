@@ -98,6 +98,31 @@ float64 minima to about 1e-6 relative (see [testing](testing.md)).
 `LineSearchFailed` far from that floor, at the first iteration or with a
 large $\lVert \nabla f \rVert_\infty$, usually means the gradient does not match f.
 
+**Interpolation** (`Options::interpolate`). A rejected trial at step $\alpha$
+gives $f(\alpha)$ in addition to $f(0)$ and $f'(0) = g \cdot d$. The next step is
+then the minimiser of the quadratic through the three,
+$\alpha^2 f'(0) / \bigl(2 (f(0) + \alpha f'(0) - f(\alpha))\bigr)$, clamped to
+$[0.1\alpha, \text{backtrack} \cdot \alpha]$. It reaches an acceptable step in fewer
+evaluations when the first trial is far too long.
+
+**Restart** (`Options::restart_on_failure`). A line search that fails while
+correction pairs are stored drops them and searches once more along $-g$,
+with the scaled first step below. Only if that fails too does the run end
+`LineSearchFailed`. Without it, one bad early pair can end a run far from the
+minimum.
+
+### The inner-product form
+
+`Direction::Gram` (`BatchedSolver`) evaluates the same recursion without
+touching q and r. Every vector in it is a combination of $-g$, the $s_i$ and
+the $y_i$, so each dot product above is a sum of entries of the Gram matrix of
+those $2c+1$ vectors. Accepting a step changes one pair and g: one pass over
+the history stores the new pair and measures its inner products with the
+others and those of the new g. The host then runs the recursion on the
+coefficients in double precision, with the same guards, and a second pass
+forms $d = c_g g + \sum_i (a_i s_i + b_i y_i)$ and the trial point. $g \cdot d$ comes
+from the same inner products.
+
 ### The first step
 
 On the first iteration there is no curvature information and $d = -g$, whose

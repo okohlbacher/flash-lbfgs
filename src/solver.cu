@@ -252,6 +252,9 @@ struct Solver::Impl {
     /* ring-buffer state (host-side indices only; the data is on the device) */
     int head = 0, count = 0;
 
+    /* the pointer mode the caller's handle had; the objective runs with it */
+    cublasPointerMode_t user_mode = CUBLAS_POINTER_MODE_HOST;
+
     Impl(int n_, const Options& o, cudaStream_t s, cublasHandle_t h)
         : n(n_), opt(o), stream(s), handle(h) {}
 
@@ -401,6 +404,7 @@ struct Solver::Impl {
     }
 
     float call(const Objective& fun, const float* x, float* g, int& evals) {
+        FLASH_CUBLAS(cublasSetPointerMode(handle, user_mode));
         const float f = fun(x, g, stream);
         ++evals;
         bind_handle();
@@ -431,6 +435,7 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
         }
     } restore{handle, saved_mode, saved_stream};
 
+    user_mode = saved_mode;
     bind_handle();
     const size_t nbytes = (size_t)n * sizeof(float);
     const int m = opt.history;
@@ -451,8 +456,10 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
     head = 0; count = 0;
     int iter = 0;
     int stall = 0;            /* consecutive flat iterations (stall safety net) */
+    bool restarted = false;   /* searching along -g after a failed line search  */
     bool ginf_known = false;  /* res.grad_inf is ||g||_inf at the current x     */
     res.status = Status::MaxIterations;
+    try {
     for (; iter < opt.max_iterations; ++iter) {
         /* primary convergence test: ||g||_inf <= gtol */
         const float ginf = g_inf_norm(g);
@@ -476,7 +483,7 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
 
         /* backtracking (Armijo) line search; the first step is scaled by
          * 1/||g||_inf on iteration 0 (steepest descent), unit afterwards */
-        float step = (iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
+        float step = (iter == 0 || restarted) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
         bool accepted = false;
         float f_trial = f_cur;
         for (int ls = 0; ls < opt.max_linesearch; ++ls) {
@@ -490,10 +497,21 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
                 accepted = true;
                 break;
             }
-            step *= opt.backtrack;
+            step = next_step(opt, step, f_cur, gTd, f_trial);
             if (step < opt.min_step) break;   /* step underflow: give up */
         }
-        if (!accepted) { res.status = Status::LineSearchFailed; break; }   /* keep last x */
+        if (!accepted) {
+            if (opt.restart_on_failure && count > 0 && !restarted) {
+                count = 0;                /* forget the history, retry along -g */
+                head = 0;
+                restarted = true;
+                --iter;
+                continue;
+            }
+            res.status = Status::LineSearchFailed;   /* keep last x */
+            break;
+        }
+        restarted = false;
 
         /* history: s_k = x_trial - x, y_k = g_trial - g, rho_k = 1/(y.s) */
         const int slot = head;
@@ -528,13 +546,22 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
         }
     }
 
-    if (!ginf_known) res.grad_inf = g_inf_norm(g);
-    /* Every value in res came back through a synchronised read, so the
-     * stream only needs waiting for when the point is still to be copied. */
-    if (x != x_user) {
-        FLASH_CUDA(cudaMemcpyAsync(x_user, x, nbytes, cudaMemcpyDeviceToDevice, stream));
-        FLASH_CUDA(cudaStreamSynchronize(stream));
+    } catch (...) {
+        /* The caller's buffer may be the one the line search writes trial
+         * points into: hand back the last accepted point before rethrowing.
+         * Best effort; the stream may be what failed. */
+        if (x != x_user)
+            cudaMemcpyAsync(x_user, x, nbytes, cudaMemcpyDeviceToDevice, stream);
+        cudaStreamSynchronize(stream);
+        throw;
     }
+
+    if (!ginf_known) res.grad_inf = g_inf_norm(g);
+    if (x != x_user)
+        FLASH_CUDA(cudaMemcpyAsync(x_user, x, nbytes, cudaMemcpyDeviceToDevice, stream));
+    /* Also after a failed line search, whose last objective call may have
+     * left work queued that still reads the caller's buffers. */
+    FLASH_CUDA(cudaStreamSynchronize(stream));
 
     res.iterations  = iter;
     res.evaluations = evals;
@@ -547,6 +574,7 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
 size_t Solver::workspace_bytes(int n, const Options& options) {
     validate(options);
     if (n < 1) throw std::invalid_argument("flash_lbfgs: Solver needs n >= 1");
+    if (n > (1 << 30)) throw std::invalid_argument("flash_lbfgs: Solver needs n <= 2^30");
     Carver c;
     carve(c, n, options.history);
     return c.used();

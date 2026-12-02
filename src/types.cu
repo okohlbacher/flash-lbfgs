@@ -34,6 +34,10 @@ void validate(const Options& o) {
     if (o.two_loop != TwoLoop::Auto && o.two_loop != TwoLoop::Cooperative &&
         o.two_loop != TwoLoop::Fused)
         fail("two_loop is not a TwoLoop value");
+    if (o.direction != Direction::TwoLoop && o.direction != Direction::Gram)
+        fail("direction is not a Direction value");
+    if (o.direction == Direction::Gram && o.history > 16)
+        fail("history must be <= 16 with Direction::Gram");
 }
 
 const char* version() noexcept { return FLASH_LBFGS_VERSION_STRING; }

@@ -98,6 +98,30 @@ search. flash-lbfgs needs somewhat more iterations for the same accuracy (on
 DSSC at 262 144 variables: 820, against ~700 for PyTorch and cuLBFGSB), and
 wins on cost per iteration.
 
+### On massivora's plmDCA problems
+
+`bench/bench_plm` runs massivora's batched pseudo-likelihood objective on real
+alignments: one problem per alignment column, $n = q + N q^2$ variables
+($q = 21$), 96 evenly spaced columns per alignment, massivora's settings
+($m = 8$, gtol $10^{-3}$). GPU time per problem on an H100, summed over the
+kernels (the GPU was shared, so wall time was not usable), mean of three runs:
+
+| sequences × columns | n | default options, massivora's slot rule | `Direction::Gram`, 48 slots | + `interpolate` |
+|---|---|---|---|---|
+| 785 × 1131 | 498 792 | 2.11 ms | 1.85 ms | 1.87 ms |
+| 2536 × 1779 | 784 560 | 5.72 ms | 3.92 ms | 3.77 ms |
+| 10729 × 1731 | 763 392 | 12.13 ms | 8.24 ms | 8.02 ms |
+| 18527 × 1350 | 595 371 | 15.85 ms | 10.12 ms | 9.46 ms |
+
+Iteration counts agree within the run-to-run spread. With the default
+options the vector passes of L-BFGS are 51–75% of the GPU time and the
+two GEMMs of the objective the rest. massivora's slot rule keeps the search
+directions in L2 (8–13 slots for the shallower alignments); `Gram` does not
+need that, and the wider batches also make the GEMMs cheaper per problem.
+With the default options one column in 96 of three of these alignments ended
+`LineSearchFailed` after two iterations, far from its minimum;
+`restart_on_failure` brought all of them to `Converged`.
+
 ## Measuring it yourself
 
 ```bash
