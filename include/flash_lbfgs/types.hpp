@@ -28,6 +28,25 @@ enum class TwoLoop : int {
     Fused       = 2,  // one cuBLAS dot plus one fused update kernel per step
 };
 
+// How BatchedSolver computes the search direction d = -H*g. Both give the
+// same direction up to floating-point rounding.
+enum class Direction : int {
+    // The two-loop recursion on the vectors: 2m+1 passes over a problem's
+    // history per iteration. Bit-compatible with the code the library was
+    // extracted from.
+    TwoLoop = 0,
+    // The same recursion on the Gram matrix of the history (the "vector-free"
+    // form): one pass computes the new inner products while it stores the new
+    // correction pair, the host solves for the 2m+1 coefficients in double
+    // precision, a second pass forms d and the next trial point. About half
+    // the memory traffic of TwoLoop at m = 8, and 3 kernel launches per
+    // iteration instead of 2m+5. Needs history <= 16. The inner products
+    // cancel where the two-loop works on the vector itself, so a run driven
+    // into the float32 noise floor stalls at a gradient a few times larger;
+    // at tolerances above the floor the two take the same number of steps.
+    Gram = 1,
+};
+
 // Algorithm settings. The defaults are the ones massivora's plmDCA uses.
 struct Options {
     // Number of (s, y) correction pairs kept, m. Memory is 2*m vectors.
@@ -58,8 +77,24 @@ struct Options {
     int   max_linesearch = 10;
     float min_step       = 1e-9f;
 
+    // On a rejected trial step t, take the minimiser of the quadratic through
+    // f(0), f'(0) and f(t) as the next step, clamped to [0.1 t, backtrack t],
+    // instead of backtrack * t. Reaches an acceptable step in fewer
+    // evaluations when the first step is far too long, as the steepest-
+    // descent step of iteration 0 usually is.
+    bool interpolate = false;
+
+    // When a line search fails with correction pairs in memory, drop them and
+    // search once more along the steepest-descent direction (with the scaled
+    // first step of iteration 0) before giving up with LineSearchFailed. A
+    // bad early pair otherwise ends the run where it stands.
+    bool restart_on_failure = false;
+
     // Solver only; BatchedSolver always uses its own batched kernels.
     TwoLoop two_loop = TwoLoop::Auto;
+
+    // BatchedSolver only.
+    Direction direction = Direction::TwoLoop;
 };
 
 // Throws std::invalid_argument naming the first setting out of range.

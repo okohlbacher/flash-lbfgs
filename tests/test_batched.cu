@@ -366,4 +366,64 @@ TEST(batched_objective_exceptions_propagate) {
     CHECK_EQ(st.converged, 10);
 }
 
+TEST(gram_direction_matches_two_loop_on_minpack2) {
+    // Direction::Gram is the same recursion on inner products: to the float32
+    // noise floor it must reach the minima Direction::TwoLoop reaches, in a
+    // comparable number of iterations, for a full, a short and a one-pair
+    // history and for the 16-pair kernels.
+    for (int m : {8, 3, 1, 12}) {
+        Options o;
+        o.gtol = 1e-6f;
+        o.max_iterations = 5000;
+        o.history = m;
+        Minpack2Batch a(48, mixed_set()), b(48, mixed_set());
+        BatchedSolver ref(a.n, 5, o);
+        const BatchStats sa = ref.solve(a, a.count());
+        o.direction = Direction::Gram;
+        BatchedSolver gram(b.n, 5, o);
+        const BatchStats sb = gram.solve(b, b.count());
+        check_bookkeeping(b, sb);
+        std::printf("    m = %2d: iterations %ld (two-loop) vs %ld (Gram)\n", m, sa.iterations, sb.iterations);
+        CHECK_EQ(sb.max_iterations, 0);
+        CHECK(sb.iterations <= sa.iterations * 1.25 + 50);
+        for (int p = 0; p < a.count(); ++p) {
+            const double scale = std::max(std::fabs((double)a.res[p].f), 0.1);
+            const double rel = std::fabs((double)b.res[p].f - a.res[p].f) / scale;
+            CHECK_MSG(rel <= 1e-5, a.probs[p].label() << " m=" << m << ": " << b.res[p].f << " vs " << a.res[p].f);
+            // Run into the float32 noise floor, Gram stalls at a gradient a few
+            // times larger than the two-loop's (1.5e-4 against 6e-5 on DPJB): its
+            // inner products cancel where the two-loop works on the vector.
+            CHECK_MSG(b.res[p].grad_inf <= 3e-4f, a.probs[p].label() << " m=" << m << ": |g|inf " << b.res[p].grad_inf
+                      << " (" << to_string(b.res[p].status) << ", " << b.res[p].iterations << " it) vs two-loop "
+                      << a.res[p].grad_inf << " (" << to_string(a.res[p].status) << ", " << a.res[p].iterations << " it)");
+        }
+    }
+}
+
+TEST(batched_nan_gradient_is_not_convergence) {
+    // fmaxf drops a NaN, so ||g||_inf of an all-NaN gradient is 0: it must
+    // not be reported as Converged.
+    struct NanBatch : BatchObjective {
+        int n;
+        std::vector<Result> res;
+        NanBatch(int n_, int problems) : n(n_), res(problems) {}
+        void evaluate(const Batch& b, const float*, float* g, float* f, cudaStream_t s) override {
+            CUDA_OK(cudaMemsetAsync(g, 0xFF, (size_t)b.size * n * sizeof(float), s));   // 0xFFFFFFFF: NaN
+            CUDA_OK(cudaMemsetAsync(f, 0, (size_t)b.size * sizeof(float), s));
+        }
+        void finalize(const Batch& b, const float*, const Result* r, cudaStream_t) override {
+            for (int e = 0; e < b.size; ++e) res[b.problem[e]] = r[e];
+        }
+    };
+    for (Direction d : {Direction::TwoLoop, Direction::Gram}) {
+        Options o;
+        o.direction = d;
+        NanBatch obj(300, 4);
+        BatchedSolver solver(300, 3, o);
+        const BatchStats st = solver.solve(obj, 4);
+        CHECK_EQ(st.converged, 0);
+        for (const Result& r : obj.res) CHECK(r.status == Status::LineSearchFailed);
+    }
+}
+
 CHECK_MAIN()

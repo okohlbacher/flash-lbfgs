@@ -356,6 +356,36 @@ TEST(objective_exceptions_propagate) {
     CHECK(r.iterations > 0);
 }
 
+TEST(exception_leaves_the_last_accepted_point) {
+    // After one accepted step the caller's buffer is the one the line search
+    // writes trial points into. An objective that throws during the second
+    // line search must still find the accepted point in x.
+    Rosenbrock p(10);
+    Options o;
+    o.two_loop = TwoLoop::Fused;        // bitwise reproducible
+    o.max_iterations = 1;
+    DeviceVec<float> x1(p.start());
+    Solver one(p.n(), o);
+    const Result r1 = one.minimize(bind(p), x1.get());
+    CHECK_EQ(r1.iterations, 1);
+
+    o.max_iterations = 100;
+    DeviceVec<float> x(p.start());
+    Solver solver(p.n(), o);
+    int calls = 0;
+    bool caught = false;
+    try {
+        solver.minimize([&](const float* xx, float* g, cudaStream_t s) {
+            if (++calls == r1.evaluations + 1) throw std::runtime_error("boom");
+            return p(xx, g, s);
+        }, x.get());
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(bitwise_equal(x.download(), x1.download()));
+}
+
 TEST(concurrent_solvers_on_separate_streams) {
     // Several threads, each with its own stream, solver and objective -- the
     // way massivora runs sites. Results must equal the sequential ones.

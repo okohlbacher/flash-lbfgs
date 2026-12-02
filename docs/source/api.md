@@ -39,7 +39,10 @@ struct Options {
     float   backtrack      = 0.5f;
     int     max_linesearch = 10;
     float   min_step       = 1e-9f;
+    bool    interpolate    = false;
+    bool    restart_on_failure = false;
     TwoLoop two_loop       = TwoLoop::Auto;
+    Direction direction    = Direction::TwoLoop;
 };
 void validate(const Options&);   // throws std::invalid_argument
 ```
@@ -55,7 +58,10 @@ void validate(const Options&);   // throws std::invalid_argument
 | `backtrack` | step shrink factor after a rejected trial | (0, 1) |
 | `max_linesearch` | objective evaluations per line search | $\ge 1$ |
 | `min_step` | the line search gives up once $\alpha$ falls below this | $\ge 0$ |
+| `interpolate` | after a rejected trial at step $\alpha$, try the minimiser of the quadratic through $f(0)$, $f'(0)$, $f(\alpha)$, clamped to $[0.1\alpha, \text{backtrack}\cdot\alpha]$, instead of backtrack·$\alpha$ | |
+| `restart_on_failure` | when a line search fails with pairs in memory, drop them and search once along $-g$ before reporting `LineSearchFailed` | |
 | `two_loop` | `Solver` only: `Auto`, `Cooperative` or `Fused` (below) | |
+| `direction` | `BatchedSolver` only: `TwoLoop` or `Gram` (below) | `Gram` needs `history` $\le 16$ |
 
 $\lVert \nabla f \rVert_\infty$ does not grow
 with the dimension, so a `gtol` calibrated on one problem carries over to
@@ -76,6 +82,22 @@ The two give the same direction up to summation order. `Cooperative` has the
 lower latency, but its kernel occupies the whole GPU while it runs. Prefer
 `Fused` when many solvers share a GPU on separate streams, or when results
 must be reproducible bit for bit.
+
+`Direction` selects how `BatchedSolver` computes the search direction:
+
+| | |
+|---|---|
+| `TwoLoop` | the recursion on the vectors, $2m+1$ passes over a problem's history per iteration; the default, and the one the pinning tests hold bit for bit |
+| `Gram` | the same recursion on the inner products of the history: one pass stores the new pair and measures the products, the host solves for the coefficients in double precision, a second pass forms the direction and the trial point |
+
+`Gram` touches the search directions once per iteration instead of $2m+1$
+times, so it does not depend on them fitting in L2 and stays fast with many
+slots. On massivora's plmDCA problems on an H100 it took the same number of
+iterations as `TwoLoop` and, with 48 slots, 1.1–1.6 times less GPU time per
+problem (see [performance](performance.md)). Its inner products cancel where
+the two-loop works on the vector itself: a run driven into the float32 noise
+floor stalls at a gradient a few times larger. Use `TwoLoop` for such runs.
+With `Gram` the host workspace grows by $(12m + 3) \cdot \text{slots} \cdot 4$ bytes.
 
 ## Status, Result
 
@@ -107,7 +129,8 @@ class OutOfMemory : public Error;          // ... with an allocation failure
 Invalid arguments (bad `Options`, `n < 1`, a workspace too small or
 misaligned) throw `std::invalid_argument`. Exceptions thrown by your objective
 propagate out of `minimize()`/`solve()` unchanged, and the solver can be used
-again afterwards.
+again afterwards. After an exception `Solver` leaves the last accepted point
+in `x`. `n` may be at most $2^{30}$.
 
 ## Solver
 
@@ -154,8 +177,9 @@ the result is in `x`.
 **cuBLAS handle.** The solver's own dot products run in
 `CUBLAS_POINTER_MODE_DEVICE`, so their results stay on the GPU. A handle you
 pass in is bound to the solver's stream for the duration of `minimize`, and
-the objective may change its pointer mode freely: the solver sets its own mode
-again after every objective call. On return the handle has the stream and
+the objective runs with the pointer mode the handle had on entry and may
+change it freely: the solver sets its own mode again after every objective
+call. On return the handle has the stream and
 pointer mode it had on entry. Sharing a handle with your objective is
 therefore safe, and avoids creating a second one.
 

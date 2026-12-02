@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@ struct SlotTable {
     int   count  [kMaxSlots];  /* L-BFGS history length       */
     int   head   [kMaxSlots];  /* ring position of next write */
     float step   [kMaxSlots];  /* line-search step            */
+    int   mask   [kMaxSlots];  /* Gram kernels: ring slots to read */
 };
 
 /* =========================================================================
@@ -254,6 +256,120 @@ __global__ void k_twoloop(SlotTable a, int t, const float* __restrict__ g, float
     if (threadIdx.x == 0) atomicAdd(out, l);
 }
 
+/* =========================================================================
+ * Direction::Gram -- the recursion on inner products instead of on vectors
+ * =========================================================================*/
+
+/* Accepted step and inner products, one pass. For an entry with head >= 0:
+ * s = x_trial - x, y = g_trial - g into ring slot head, commit x <- x_trial.
+ * For every entry: commit g <- g_trial and accumulate, per ring slot p in
+ * mask (the stored pairs) or p == head (the new pair),
+ *   A[p] = s.y_p   B[p] = y.s_p   C[p] = y.y_p   D[p] = g.s_p   E[p] = g.y_p
+ * and g.g into dots[s] = [A (m), B (m), C (m), D (m), E (m), g.g] (zero on
+ * entry), ||g||_inf into ginf[s] (zero on entry). head < 0 is a problem's
+ * first evaluation: only g, g.g and ||g||_inf. MH >= m is the compile-time
+ * bound that keeps the accumulators in registers. blockDim.x = 256. */
+template <int MH>
+__global__ void k_update(SlotTable a, float* __restrict__ x, const float* __restrict__ xt,
+                         float* __restrict__ g, const float* __restrict__ gt,
+                         float* __restrict__ sbuf, float* __restrict__ ybuf,
+                         double* __restrict__ dots, float* __restrict__ ginf, int n, int m) {
+    const int e = blockIdx.y, s = a.slot[e], h = a.head[e], mask = a.mask[e];
+    const size_t base = (size_t)s * n;
+    float* S0 = sbuf + (size_t)s * m * n;
+    float* Y0 = ybuf + (size_t)s * m * n;
+    float* sv = S0 + (size_t)(h < 0 ? 0 : h) * n;
+    float* yv = Y0 + (size_t)(h < 0 ? 0 : h) * n;
+    float A[MH], Bv[MH], C[MH], D[MH], E[MH];
+    #pragma unroll
+    for (int p = 0; p < MH; ++p) A[p] = Bv[p] = C[p] = D[p] = E[p] = 0.0f;
+    float gg = 0.0f, gmax = 0.0f;
+    FLASH_GRID_STRIDE(i, n) {
+        const float gn = gt[base + i];
+        float sd = 0.0f, yd = 0.0f;
+        if (h >= 0) {
+            const float xn = xt[base + i];
+            sd = xn - x[base + i];
+            yd = gn - g[base + i];
+            sv[i] = sd;
+            yv[i] = yd;
+            x[base + i] = xn;
+        }
+        g[base + i] = gn;
+        gg += gn * gn;
+        gmax = fmaxf(gmax, fabsf(gn));
+        #pragma unroll
+        for (int p = 0; p < MH; ++p) {
+            float sp, yp;
+            if (p == h) { sp = sd; yp = yd; }
+            else if ((mask >> p) & 1) { sp = S0[(size_t)p * n + i]; yp = Y0[(size_t)p * n + i]; }
+            else continue;
+            A[p] += sd * yp;
+            Bv[p] += yd * sp;
+            C[p] += yd * yp;
+            D[p] += gn * sp;
+            E[p] += gn * yp;
+        }
+    }
+
+    constexpr int K = 5 * MH + 1;
+    __shared__ float sh[8][K];
+    float v[K];
+    #pragma unroll
+    for (int p = 0; p < MH; ++p) {
+        v[p] = A[p]; v[MH + p] = Bv[p]; v[2 * MH + p] = C[p]; v[3 * MH + p] = D[p]; v[4 * MH + p] = E[p];
+    }
+    v[5 * MH] = gg;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float t = warp_sum(v[k]);
+        if (lane == 0) sh[wid][k] = t;
+    }
+    __syncthreads();
+    double* out = dots + (size_t)s * (5 * m + 1);
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        float t = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) t += sh[w][k];
+        const int p = k % MH;
+        if (k == 5 * MH)  atomicAdd(&out[5 * m], (double)t);
+        else if (p < m && t != 0.0f) atomicAdd(&out[(k / MH) * m + p], (double)t);
+    }
+    gmax = block_max(gmax);
+    if (threadIdx.x == 0) atomic_max_nonneg(&ginf[s], gmax);
+}
+
+/* dir = cg*g + sum over the ring slots p in mask of cs[p]*s_p + cy[p]*y_p,
+ * and the first trial point x_trial = x + step*dir. coef[s] = [cs (m),
+ * cy (m), cg]. */
+template <int MH>
+__global__ void k_direction(SlotTable a, const float* __restrict__ x, float* __restrict__ xt,
+                            const float* __restrict__ g, float* __restrict__ dir,
+                            const float* __restrict__ sbuf, const float* __restrict__ ybuf,
+                            const float* __restrict__ coef, int n, int m) {
+    const int e = blockIdx.y, s = a.slot[e], mask = a.mask[e];
+    const size_t base = (size_t)s * n;
+    const float* S0 = sbuf + (size_t)s * m * n;
+    const float* Y0 = ybuf + (size_t)s * m * n;
+    const float* c = coef + (size_t)s * (2 * m + 1);
+    const float step = a.step[e], cg = c[2 * m];
+    float cs[MH], cy[MH];
+    #pragma unroll
+    for (int p = 0; p < MH; ++p) {
+        const bool on = p < m && ((mask >> p) & 1);
+        cs[p] = on ? c[p] : 0.0f;
+        cy[p] = on ? c[m + p] : 0.0f;
+    }
+    FLASH_GRID_STRIDE(i, n) {
+        float d = cg * g[base + i];
+        #pragma unroll
+        for (int p = 0; p < MH; ++p)
+            if ((mask >> p) & 1) d += cs[p] * S0[(size_t)p * n + i] + cy[p] * Y0[(size_t)p * n + i];
+        dir[base + i] = d;
+        xt[base + i] = x[base + i] + step * d;
+    }
+}
+
 /* The default starting point: zero. */
 __global__ void k_zero(Batch b, float* __restrict__ x) {
     const size_t base = (size_t)b.slot[blockIdx.y] * b.n;
@@ -266,7 +382,15 @@ struct SlotState {
     bool   ginf_known = false;
     Status status = Status::MaxIterations;
     int    iter = 0, ls = 0, stall = 0, head = 0, count = 0, evals = 0;
+    bool   restarted = false; /* searching along -g after a failed line search */
     float  step = 0.0f, f_cur = 0.0f, gtd = 0.0f, ginf = 0.0f;
+};
+
+/* Host side of Direction::Gram: one problem's inner products by ring slot,
+ * sy[a*m + b] = s_a.y_b, yy[a*m + b] = y_a.y_b, gs[a] = g.s_a, gy[a] = g.y_a. */
+struct Gram {
+    std::vector<double> sy, yy, gs, gy;
+    double gg = 0.0;
 };
 
 /* The device buffers, carved from the workspace. */
@@ -277,9 +401,11 @@ struct Buffers {
     float *ginf = nullptr;    /* ||g||_inf per slot, measured on demand       */
     float *scr = nullptr;     /* two-loop scratch, 2m + 3 per slot            */
     float *f = nullptr;       /* objective per slot                           */
+    double *dots = nullptr;   /* Gram: 5m + 1 inner products per slot         */
+    float *coef = nullptr;    /* Gram: 2m + 1 direction coefficients per slot */
 };
 
-inline Buffers carve(Carver& c, int n, int S, int m) {
+inline Buffers carve(Carver& c, int n, int S, int m, bool gram) {
     const size_t Sn = (size_t)S * n;
     Buffers b;
     b.x     = c.take<float>(Sn);
@@ -295,6 +421,10 @@ inline Buffers carve(Carver& c, int n, int S, int m) {
     b.ginf  = c.take<float>((size_t)S);
     b.scr   = c.take<float>((size_t)S * (2 * m + 3));
     b.f     = c.take<float>((size_t)S);
+    if (gram) {
+        b.dots = c.take<double>((size_t)S * (5 * m + 1));
+        b.coef = c.take<float>((size_t)S * (2 * m + 1));
+    }
     return b;
 }
 
@@ -332,10 +462,17 @@ struct BatchedSolver::Impl {
     float*       h_f = nullptr;     /* S objective values                     */
     float*       h_scr = nullptr;   /* S * (2m + 3) two-loop scalars          */
     float*       h_ginf = nullptr;  /* S                                      */
+    bool         gram = false;      /* Options::direction == Direction::Gram  */
+    float*       h_coef = nullptr;  /* Gram: S * (2m + 1)                     */
+    double*      h_dots = nullptr;  /* Gram: S * (5m + 1)                     */
+    std::vector<Gram> gram_st;      /* Gram: inner products per slot          */
+#ifdef FLASH_LBFGS_TRACE
+    long trace_guard = 0, trace_fallback = 0;
+#endif
     std::vector<SlotState> st;
 
     Impl(int n_, int S_, const Options& o, cudaStream_t s)
-        : n(n_), S(S_), m(o.history), opt(o), stream(s) {}
+        : n(n_), S(S_), m(o.history), opt(o), stream(s), gram(o.direction == Direction::Gram) {}
 
     ~Impl() {
         if (own_host && h_mem) {
@@ -344,19 +481,23 @@ struct BatchedSolver::Impl {
         }
     }
 
-    static size_t host_floats(int S, int m) { return (size_t)S * (2 * m + 3 + 2); }
+    /* f, ginf, scr; with Gram also coef and (as doubles) dots. The floats
+     * before dots add up to an even count, so the doubles are aligned. */
+    static size_t host_floats(int S, int m, bool gram) {
+        return (size_t)S * (2 * m + 3 + 2) + (gram ? (size_t)S * (2 * m + 1 + 2 * (5 * m + 1)) : 0);
+    }
 
     void setup(void* workspace, size_t bytes, void* host, size_t host_bytes) {
         const size_t need = BatchedSolver::workspace_bytes(n, S, opt);
         if (workspace) ws_mem.reset(new Workspace(workspace, bytes, need));
         else           ws_mem.reset(new Workspace(need, stream));
         Carver c(ws_mem->get());
-        buf = carve(c, n, S, m);
+        buf = carve(c, n, S, m, gram);
         int dev = 0, v = 0;
         FLASH_CUDA(cudaGetDevice(&dev));
         FLASH_CUDA(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev));
         num_sm = std::max(1, v);
-        const size_t hneed = host_floats(S, m) * sizeof(float);
+        const size_t hneed = host_floats(S, m, gram) * sizeof(float);
         if (host) {
             if (host_bytes < hneed)
                 throw std::invalid_argument("flash_lbfgs: host workspace of " +
@@ -370,6 +511,15 @@ struct BatchedSolver::Impl {
         h_f    = h_mem;
         h_ginf = h_mem + S;
         h_scr  = h_mem + 2 * S;
+        if (gram) {
+            h_coef = h_scr + (size_t)S * (2 * m + 3);
+            h_dots = reinterpret_cast<double*>(h_coef + (size_t)S * (2 * m + 1));
+            gram_st.assign(S, Gram());
+            for (Gram& q : gram_st) {
+                q.sy.assign((size_t)m * m, 0.0); q.yy.assign((size_t)m * m, 0.0);
+                q.gs.assign(m, 0.0); q.gy.assign(m, 0.0);
+            }
+        }
     }
 
     int scr_width() const { return 2 * m + 3; }
@@ -408,9 +558,105 @@ struct BatchedSolver::Impl {
         finished.push_back(s);
     }
 
+    void gram_update(const SlotTable& upd);
+    float gram_direction(int s, unsigned& mask);
     void move_slot(BatchObjective& obj, int src, int dst);
     BatchStats solve(BatchObjective& obj, int problems);
 };
+
+/* Direction::Gram, device half: store the new pairs and measure the inner
+ * products of every entry of upd (see k_update), then fold them into the
+ * slots' Gram matrices. One stream synchronisation. */
+void BatchedSolver::Impl::gram_update(const SlotTable& upd) {
+    const int w = 5 * m + 1;
+    FLASH_CUDA(cudaMemsetAsync(buf.dots, 0, (size_t)S * w * sizeof(double), stream));
+    FLASH_CUDA(cudaMemsetAsync(buf.ginf, 0, (size_t)S * sizeof(float), stream));
+    const dim3 grid = vec_grid(upd);
+    if (m <= 4)
+        k_update<4><<<grid, kThreads, 0, stream>>>(upd, buf.x, buf.xt, buf.g, buf.gt, buf.sbuf,
+                                                   buf.ybuf, buf.dots, buf.ginf, n, m);
+    else if (m <= 8)
+        k_update<8><<<grid, kThreads, 0, stream>>>(upd, buf.x, buf.xt, buf.g, buf.gt, buf.sbuf,
+                                                   buf.ybuf, buf.dots, buf.ginf, n, m);
+    else
+        k_update<16><<<grid, kThreads, 0, stream>>>(upd, buf.x, buf.xt, buf.g, buf.gt, buf.sbuf,
+                                                    buf.ybuf, buf.dots, buf.ginf, n, m);
+    FLASH_CUDA(cudaMemcpyAsync(h_dots, buf.dots, (size_t)S * w * sizeof(double),
+                               cudaMemcpyDeviceToHost, stream));
+    FLASH_CUDA(cudaMemcpyAsync(h_ginf, buf.ginf, (size_t)S * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    FLASH_LAUNCHED();
+    FLASH_CUDA(cudaStreamSynchronize(stream));
+
+    for (int e = 0; e < upd.n; ++e) {
+        const int s = upd.slot[e], h = upd.head[e];
+        const double* d = h_dots + (size_t)s * w;
+        Gram& q = gram_st[s];
+        q.gg = d[5 * m];
+        for (int p = 0; p < m; ++p) {
+            if (p != h && !((upd.mask[e] >> p) & 1)) continue;
+            q.gs[p] = d[3 * m + p];
+            q.gy[p] = d[4 * m + p];
+            if (h < 0) continue;
+#ifdef FLASH_LBFGS_TRACE
+            if (p == h && !(d[p] > 1e-12)) ++trace_guard;
+#endif
+            q.sy[(size_t)h * m + p] = d[p];            /* s_h.y_p */
+            q.sy[(size_t)p * m + h] = d[m + p];        /* s_p.y_h */
+            q.yy[(size_t)h * m + p] = q.yy[(size_t)p * m + h] = d[2 * m + p];
+        }
+        /* fmaxf drops a NaN; the sum g.g keeps it */
+        st[s].ginf = (q.gg == q.gg) ? h_ginf[s] : std::nanf("");
+        st[s].ginf_known = true;
+    }
+}
+
+/* Direction::Gram, host half: the two-loop recursion on slot s's Gram matrix.
+ * Writes the coefficients of d = -H*g over [s_p, y_p, g] into h_coef, sets
+ * mask to the ring slots that carry a nonzero coefficient, returns g.d. The
+ * guards are the two-loop's: rho = 0 for s.y <= 1e-12, gamma = 1 unless
+ * s.y > 1e-12 and y.y > 1e-30. */
+float BatchedSolver::Impl::gram_direction(int s, unsigned& mask) {
+    const SlotState& z = st[s];
+    const Gram& q = gram_st[s];
+    const int c = z.count;
+    double cs[16] = {0}, cy[16] = {0}, alpha[16], rho[16], cg = -1.0;
+    auto sigma = [&](int j) { return (z.head - 1 - j + 2 * m) % m; };
+    for (int j = 0; j < c; ++j) {                    /* newest -> oldest */
+        const int p = sigma(j);
+        const double sy = q.sy[(size_t)p * m + p];
+        rho[p] = (sy > 1e-12) ? 1.0 / sy : 0.0;
+        double dot = cg * q.gs[p];
+        for (int k = 0; k < j; ++k) dot += cy[sigma(k)] * q.sy[(size_t)p * m + sigma(k)];
+        alpha[p] = rho[p] * dot;
+        cy[p] = -alpha[p];
+    }
+    if (c > 0) {
+        const int p = sigma(0);
+        const double sy = q.sy[(size_t)p * m + p], yy = q.yy[(size_t)p * m + p];
+        const double gamma = (sy > 1e-12 && yy > 1e-30) ? sy / yy : 1.0;
+        cg *= gamma;
+        for (int j = 0; j < c; ++j) cy[sigma(j)] *= gamma;
+    }
+    for (int j = c - 1; j >= 0; --j) {               /* oldest -> newest */
+        const int p = sigma(j);
+        double dot = cg * q.gy[p];
+        for (int k = 0; k < c; ++k) dot += cy[sigma(k)] * q.yy[(size_t)p * m + sigma(k)];
+        for (int k = c - 1; k > j; --k) dot += cs[sigma(k)] * q.sy[(size_t)sigma(k) * m + p];
+        cs[p] = alpha[p] - rho[p] * dot;
+    }
+    double gtd = cg * q.gg;
+    float* out = h_coef + (size_t)s * (2 * m + 1);
+    mask = 0;
+    for (int p = 0; p < m; ++p) {
+        out[p] = (float)cs[p];
+        out[m + p] = (float)cy[p];
+        if (out[p] != 0.0f || out[m + p] != 0.0f) mask |= 1u << p;
+        gtd += cs[p] * q.gs[p] + cy[p] * q.gy[p];
+    }
+    out[2 * m] = (float)cg;
+    return (float)gtd;
+}
 
 /* Move an active slot's state into a free slot, so active slots stay
  * contiguous and the objective only spans live rows once the queue drains.
@@ -432,11 +678,16 @@ void BatchedSolver::Impl::move_slot(BatchObjective& obj, int src, int dst) {
     obj.move(src, dst, stream);
     st[dst] = st[src];
     st[src] = SlotState();
+    if (gram) std::swap(gram_st[dst], gram_st[src]);
 }
 
 BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
     BatchStats tally;
     tally.slots = S;
+#ifdef FLASH_LBFGS_TRACE
+    long trace_rej[8] = {0}, trace_acc[8] = {0};
+    trace_guard = trace_fallback = 0;
+#endif
     if (problems < 0) throw std::invalid_argument("flash_lbfgs: solve() needs problems >= 0");
     if (problems == 0) return tally;
     const int sw = scr_width();
@@ -493,12 +744,16 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 continue;
             }
             if (f <= z.f_cur + opt.armijo_c1 * z.step * z.gtd) {
+#ifdef FLASH_LBFGS_TRACE
+                ++trace_acc[std::min(z.iter, 7)];
+#endif
                 add(accept, s);                 /* writes ring slot z.head */
                 z.head = (z.head + 1) % m;
                 if (z.count < m) ++z.count;
                 const float f_prev = z.f_cur;
                 z.f_cur = f;
                 ++z.iter;
+                z.restarted = false;
                 z.ginf_known = false;
                 if (fabsf(f_prev - z.f_cur) <= opt.ftol * (fabsf(z.f_cur) + 1.0f)) ++z.stall;
                 else                                                                z.stall = 0;
@@ -512,15 +767,87 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                     add(need_dir, s);
                 }
             } else {
-                z.step *= opt.backtrack;
+#ifdef FLASH_LBFGS_TRACE
+                ++trace_rej[std::min(z.iter, 7)];
+#endif
+                z.step = next_step(opt, z.step, z.f_cur, z.gtd, f);
                 ++z.ls;
-                if (z.step < opt.min_step || z.ls >= opt.max_linesearch)
-                    finish(finished, s, Status::LineSearchFailed);
-                else
+                if (z.step < opt.min_step || z.ls >= opt.max_linesearch) {
+                    if (opt.restart_on_failure && z.count > 0 && !z.restarted) {
+                        z.count = 0;            /* forget the history, retry along -g */
+                        z.head = 0;
+                        z.restarted = true;
+                        add(need_dir, s);
+                    } else {
+                        finish(finished, s, Status::LineSearchFailed);
+                    }
+                } else {
                     add(trial, s);
+                }
             }
         }
 
+        if (gram) {
+            /* ---- 3'. Direction::Gram: one pass stores the pairs and measures
+             * the inner products, the host solves, one pass forms dir and the
+             * trial point ---- */
+            SlotTable upd{};
+            auto add_upd = [&](const SlotTable& from, bool accepted) {
+                for (int e = 0; e < from.n; ++e) {
+                    const int u = upd.n++;
+                    upd.slot[u] = from.slot[e];
+                    upd.head[u] = accepted ? from.head[e] : -1;
+                    const int old = accepted ? std::min(from.count[e], m) : 0;   /* pairs stored before */
+                    upd.mask[u] = (old >= m ? (1 << m) - 1 : (1 << old) - 1) & ~(accepted ? 1 << from.head[e] : 0);
+                }
+            };
+            add_upd(commit, false);
+            add_upd(accept, true);
+            {
+                if (upd.n) gram_update(upd);
+                SlotTable dt{};
+                for (int e = 0; e < need_dir.n; ++e) {
+                    const int s = need_dir.slot[e];
+                    SlotState& z = st[s];
+                    if (z.ginf <= opt.gtol) { finish(finished, s, Status::Converged); continue; }
+                    unsigned mask = 0;
+                    float gtd = gram_direction(s, mask);
+                    if (!(gtd < 0.0f)) {             /* steepest-descent fallback */
+#ifdef FLASH_LBFGS_TRACE
+                        ++trace_fallback;
+#endif
+                        float* cf = h_coef + (size_t)s * (2 * m + 1);
+                        std::fill(cf, cf + 2 * m, 0.0f);
+                        cf[2 * m] = -1.0f;
+                        mask = 0;
+                        gtd = -(float)gram_st[s].gg;
+                    }
+                    z.gtd  = gtd;
+                    z.step = (z.iter == 0 || z.restarted) ? fminf(1.0f, 1.0f / (z.ginf + 1e-12f)) : 1.0f;
+                    z.ls   = 0;
+                    const int u = dt.n++;
+                    dt.slot[u] = s; dt.step[u] = z.step; dt.mask[u] = (int)mask;
+                }
+                if (dt.n) {
+                    FLASH_CUDA(cudaMemcpyAsync(buf.coef, h_coef, (size_t)S * (2 * m + 1) * sizeof(float),
+                                               cudaMemcpyHostToDevice, stream));
+                    const dim3 grid = vec_grid(dt);
+                    if (m <= 4)
+                        k_direction<4><<<grid, kThreads, 0, stream>>>(dt, buf.x, buf.xt, buf.g, buf.dir,
+                                                                      buf.sbuf, buf.ybuf, buf.coef, n, m);
+                    else if (m <= 8)
+                        k_direction<8><<<grid, kThreads, 0, stream>>>(dt, buf.x, buf.xt, buf.g, buf.dir,
+                                                                      buf.sbuf, buf.ybuf, buf.coef, n, m);
+                    else
+                        k_direction<16><<<grid, kThreads, 0, stream>>>(dt, buf.x, buf.xt, buf.g, buf.dir,
+                                                                       buf.sbuf, buf.ybuf, buf.coef, n, m);
+                }
+            }
+            if (trial.n)
+                k_trial<<<vec_grid(trial), kThreads, 0, stream>>>(trial, buf.xt, buf.x, buf.dir, n);
+        }
+        bool need_ginf = false, ginf_synced = false;
+        if (!gram) {
         if (commit.n)
             k_scale_copy<<<vec_grid(commit), kThreads, 0, stream>>>(commit, buf.g, buf.gt, 1.0f, n);
         if (accept.n) {
@@ -530,14 +857,13 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         }
         /* ||g||_inf where it has not been measured at the final point (only in
          * rounds where such a problem stops), read back at the next sync */
-        const bool need_ginf = unmeasured.n > 0;
+        need_ginf = unmeasured.n > 0;
         if (need_ginf) {
             FLASH_CUDA(cudaMemsetAsync(buf.ginf, 0, (size_t)S * sizeof(float), stream));
             k_ginf<<<vec_grid(unmeasured), kThreads, 0, stream>>>(unmeasured, buf.g, buf.ginf, n);
             FLASH_CUDA(cudaMemcpyAsync(h_ginf, buf.ginf, (size_t)n_active * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
         }
-        bool ginf_synced = false;
 
         /* ---- 3. New search direction for slots starting an iteration ---- */
         if (need_dir.n) {
@@ -559,14 +885,15 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 const int s = need_dir.slot[e];
                 SlotState& z = st[s];
                 const float* sc = h_scr + (size_t)s * sw;
-                const float gg = sc[2 * m], ginf = sc[2 * m + 1];
+                const float gg = sc[2 * m];
+                const float ginf = (gg == gg) ? sc[2 * m + 1] : gg;   /* fmaxf drops a NaN, the sum keeps it */
                 z.ginf = ginf;
                 z.ginf_known = true;
                 if (ginf <= opt.gtol) { finish(finished, s, Status::Converged); continue; }
                 float gtd = (z.count > 0) ? sc[2 * m + 2] : -gg;
                 if (!(gtd < 0.0f)) { add(fallback, s); gtd = -gg; }
                 z.gtd  = gtd;
-                z.step = (z.iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
+                z.step = (z.iter == 0 || z.restarted) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
                 z.ls   = 0;
                 add(trial, s);
             }
@@ -576,6 +903,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         }
         if (trial.n)
             k_trial<<<vec_grid(trial), kThreads, 0, stream>>>(trial, buf.xt, buf.x, buf.dir, n);
+        }
 
         /* ---- 4. Retire finished problems, refill from the queue, compact ---- */
         if (!finished.empty()) {
@@ -631,6 +959,11 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
         FLASH_LAUNCHED();
     }
     FLASH_CUDA(cudaStreamSynchronize(stream));
+#ifdef FLASH_LBFGS_TRACE
+    std::fprintf(stderr, "trace: rejected trials / accepted steps by iteration (0..6, 7+):");
+    for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %ld/%ld", trace_rej[i], trace_acc[i]);
+    std::fprintf(stderr, "\ntrace: curvature guard (s.y <= 1e-12) hits %ld, fallbacks %ld\n", trace_guard, trace_fallback);
+#endif
     return tally;
 }
 
@@ -642,10 +975,12 @@ size_t BatchedSolver::workspace_bytes(int n, int slots, const Options& options) 
     if (slots < 1 || slots > kMaxSlots)
         throw std::invalid_argument("flash_lbfgs: BatchedSolver needs 1 <= slots <= " +
                                     std::to_string(kMaxSlots));
+    if (n > (1 << 30))
+        throw std::invalid_argument("flash_lbfgs: BatchedSolver needs n <= 2^30");
     if ((size_t)n * slots > (size_t)INT32_MAX)
         throw std::invalid_argument("flash_lbfgs: slots * n exceeds the kernels' index range");
     Carver c;
-    carve(c, n, slots, options.history);
+    carve(c, n, slots, options.history, options.direction == Direction::Gram);
     return c.used();
 }
 
@@ -654,7 +989,7 @@ size_t BatchedSolver::host_workspace_bytes(int slots, const Options& options) {
     if (slots < 1 || slots > kMaxSlots)
         throw std::invalid_argument("flash_lbfgs: BatchedSolver needs 1 <= slots <= " +
                                     std::to_string(kMaxSlots));
-    return Impl::host_floats(slots, options.history) * sizeof(float);
+    return Impl::host_floats(slots, options.history, options.direction == Direction::Gram) * sizeof(float);
 }
 
 BatchedSolver::BatchedSolver(int n, int slots, const Options& options, cudaStream_t stream)

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- `Options::direction = Direction::Gram` (`BatchedSolver`): the search
+  direction from the inner products of the history, in two passes and three
+  kernel launches per iteration.
+- `Options::interpolate`: quadratic interpolation after a rejected trial step.
+- `Options::restart_on_failure`: one steepest-descent search before
+  `LineSearchFailed`.
+- `BatchedSolver` no longer reports `Converged` for a gradient that is NaN.
+- `Solver`: the objective runs with the caller's cuBLAS pointer mode; after an
+  exception `x` holds the last accepted point; `minimize` always returns with
+  the stream idle. `n` is limited to 2^30 in both solvers.
+- `bench_plm`: massivora's plmDCA objective on real alignments.
+
 ## 0.1.0
 
 First release
