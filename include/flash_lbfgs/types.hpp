@@ -51,12 +51,25 @@ struct Options {
 
     // Backtracking Armijo line search. The first iteration tries
     // min(1, 1/||g||_inf), every later one the unit step; each failure
-    // multiplies the step by `backtrack`. The search fails after
-    // `max_linesearch` evaluations or once the step drops below `min_step`.
+    // multiplies the step by `backtrack` (see `interpolate`). The search
+    // fails after `max_linesearch` evaluations or once the step drops below
+    // `min_step`.
     float armijo_c1      = 1e-4f;
     float backtrack      = 0.5f;
     int   max_linesearch = 10;
     float min_step       = 1e-9f;
+
+    // On a rejected trial step t, take the minimiser of the quadratic through
+    // f(0), f'(0) and f(t) as the next step, clamped to [0.1 t, backtrack t],
+    // instead of backtrack * t. Reaches an acceptable step in fewer
+    // evaluations when the first trial is far too long.
+    bool interpolate = false;
+
+    // When a line search fails with correction pairs in memory, drop them and
+    // search once more along the steepest-descent direction (with the scaled
+    // first step of iteration 0) before giving up with LineSearchFailed. A
+    // bad early pair otherwise ends the run where it stands.
+    bool restart_on_failure = false;
 
     // Solver only; BatchedSolver always uses its own batched kernels.
     TwoLoop two_loop = TwoLoop::Auto;

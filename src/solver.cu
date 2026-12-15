@@ -251,6 +251,9 @@ struct Solver::Impl {
     /* ring-buffer state (host-side indices only; the data is on the device) */
     int head = 0, count = 0;
 
+    /* the pointer mode the caller's handle had; the objective runs with it */
+    cublasPointerMode_t user_mode = CUBLAS_POINTER_MODE_HOST;
+
     Impl(int n_, const Options& o, cudaStream_t s, cublasHandle_t h)
         : n(n_), opt(o), stream(s), handle(h) {}
 
@@ -400,6 +403,7 @@ struct Solver::Impl {
     }
 
     float call(const Objective& fun, const float* x, float* g, int& evals) {
+        FLASH_CUBLAS(cublasSetPointerMode(handle, user_mode));
         const float f = fun(x, g, stream);
         ++evals;
         bind_handle();
@@ -430,6 +434,7 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
         }
     } restore{handle, saved_mode, saved_stream};
 
+    user_mode = saved_mode;
     bind_handle();
     const size_t nbytes = (size_t)n * sizeof(float);
     const int m = opt.history;
@@ -450,90 +455,112 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
     head = 0; count = 0;
     int iter = 0;
     int stall = 0;            /* consecutive flat iterations (stall safety net) */
+    bool restarted = false;   /* searching along -g after a failed line search  */
     bool ginf_known = false;  /* res.grad_inf is ||g||_inf at the current x     */
     res.status = Status::MaxIterations;
-    for (; iter < opt.max_iterations; ++iter) {
-        /* primary convergence test: ||g||_inf <= gtol */
-        const float ginf = g_inf_norm(g);
-        res.grad_inf = ginf;
-        ginf_known = true;
-        if (ginf <= opt.gtol) { res.status = Status::Converged; break; }
+    try {
+        for (; iter < opt.max_iterations; ++iter) {
+            /* primary convergence test: ||g||_inf <= gtol */
+            const float ginf = g_inf_norm(g);
+            res.grad_inf = ginf;
+            ginf_known = true;
+            if (ginf <= opt.gtol) { res.status = Status::Converged; break; }
 
-        /* search direction dir = -H*g */
-        two_loop_recursion(g);
+            /* search direction dir = -H*g */
+            two_loop_recursion(g);
 
-        /* directional derivative g.d (< 0 for a descent direction) */
-        FLASH_CUBLAS(cublasSdot(handle, n, g, 1, buf.dir, 1, T(WS_GTD)));
-        float gTd = read_scalar(T(WS_GTD));
-        if (!(gTd < 0.0f)) {
-            /* not a descent direction (degenerate curvature): fall back to
-             * steepest descent, g.d = -||g||_2^2 */
-            lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(buf.dir, g, g, -1.0f, 0.0f, n);
-            FLASH_CUBLAS(cublasSdot(handle, n, g, 1, g, 1, T(WS_GG)));
-            gTd = -read_scalar(T(WS_GG));
-        }
+            /* directional derivative g.d (< 0 for a descent direction) */
+            FLASH_CUBLAS(cublasSdot(handle, n, g, 1, buf.dir, 1, T(WS_GTD)));
+            float gTd = read_scalar(T(WS_GTD));
+            if (!(gTd < 0.0f)) {
+                /* not a descent direction (degenerate curvature): fall back to
+                 * steepest descent, g.d = -||g||_2^2 */
+                lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(buf.dir, g, g, -1.0f, 0.0f, n);
+                FLASH_CUBLAS(cublasSdot(handle, n, g, 1, g, 1, T(WS_GG)));
+                gTd = -read_scalar(T(WS_GG));
+            }
 
-        /* backtracking (Armijo) line search; the first step is scaled by
-         * 1/||g||_inf on iteration 0 (steepest descent), unit afterwards */
-        float step = (iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
-        bool accepted = false;
-        float f_trial = f_cur;
-        for (int ls = 0; ls < opt.max_linesearch; ++ls) {
-            /* x_trial = x + step * dir */
-            lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(xt, x, buf.dir, 1.0f, step, n);
-            FLASH_LAUNCHED();
+            /* backtracking (Armijo) line search; the first step is scaled by
+             * 1/||g||_inf on iteration 0 and after a restart (steepest descent),
+             * unit afterwards */
+            float step = (iter == 0 || restarted) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
+            bool accepted = false;
+            float f_trial = f_cur;
+            for (int ls = 0; ls < opt.max_linesearch; ++ls) {
+                /* x_trial = x + step * dir */
+                lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(xt, x, buf.dir, 1.0f, step, n);
+                FLASH_LAUNCHED();
 
-            f_trial = call(fun, xt, gt, evals);
+                f_trial = call(fun, xt, gt, evals);
 
-            if (f_trial <= f_cur + opt.armijo_c1 * step * gTd) {
-                accepted = true;
+                if (f_trial <= f_cur + opt.armijo_c1 * step * gTd) {
+                    accepted = true;
+                    break;
+                }
+                step = next_step(opt, step, f_cur, gTd, f_trial);
+                if (step < opt.min_step) break;   /* step underflow: give up */
+            }
+            if (!accepted) {
+                if (opt.restart_on_failure && count > 0 && !restarted) {
+                    count = 0;                    /* forget the history, retry along -g */
+                    head = 0;
+                    restarted = true;
+                    --iter;
+                    continue;
+                }
+                res.status = Status::LineSearchFailed;   /* keep last x */
                 break;
             }
-            step *= opt.backtrack;
-            if (step < opt.min_step) break;   /* step underflow: give up */
+            restarted = false;
+
+            /* history: s_k = x_trial - x, y_k = g_trial - g, rho_k = 1/(y.s) */
+            const int slot = head;
+            float* sv = buf.s_buf + (size_t)slot * n;
+            float* yv = buf.y_buf + (size_t)slot * n;
+            lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(sv, xt, x, 1.0f, -1.0f, n);
+            lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(yv, gt, g, 1.0f, -1.0f, n);
+            FLASH_CUBLAS(cublasSdot(handle, n, yv, 1, sv, 1, T(WS_SY)));
+            lbfgs_rho<<<1, 1, 0, stream>>>(RHO(slot), T(WS_SY));
+            FLASH_LAUNCHED();
+            head = (head + 1) % m;
+            if (count < m) ++count;
+
+            /* commit the accepted step by pointer swap */
+            std::swap(x, xt);
+            std::swap(g, gt);
+            const float f_prev = f_cur;
+            f_cur = f_trial;
+            ginf_known = false;
+
+            /* stall safety net -- not a convergence test: stops a run that has
+             * flat-lined at the noise floor instead of spinning to
+             * max_iterations. Relative, and must persist stall_patience steps. */
+            if (fabsf(f_prev - f_cur) <= opt.ftol * (fabsf(f_cur) + 1.0f))
+                ++stall;
+            else
+                stall = 0;
+            if (opt.stall_patience > 0 && stall >= opt.stall_patience) {
+                res.status = Status::Stalled;
+                ++iter;
+                break;
+            }
         }
-        if (!accepted) { res.status = Status::LineSearchFailed; break; }   /* keep last x */
-
-        /* history: s_k = x_trial - x, y_k = g_trial - g, rho_k = 1/(y.s) */
-        const int slot = head;
-        float* sv = buf.s_buf + (size_t)slot * n;
-        float* yv = buf.y_buf + (size_t)slot * n;
-        lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(sv, xt, x, 1.0f, -1.0f, n);
-        lbfgs_axpby<<<blocks, kThreads, 0, stream>>>(yv, gt, g, 1.0f, -1.0f, n);
-        FLASH_CUBLAS(cublasSdot(handle, n, yv, 1, sv, 1, T(WS_SY)));
-        lbfgs_rho<<<1, 1, 0, stream>>>(RHO(slot), T(WS_SY));
-        FLASH_LAUNCHED();
-        head = (head + 1) % m;
-        if (count < m) ++count;
-
-        /* commit the accepted step by pointer swap */
-        std::swap(x, xt);
-        std::swap(g, gt);
-        const float f_prev = f_cur;
-        f_cur = f_trial;
-        ginf_known = false;
-
-        /* stall safety net -- not a convergence test: stops a run that has
-         * flat-lined at the noise floor instead of spinning to
-         * max_iterations. Relative, and must persist stall_patience steps. */
-        if (fabsf(f_prev - f_cur) <= opt.ftol * (fabsf(f_cur) + 1.0f))
-            ++stall;
-        else
-            stall = 0;
-        if (opt.stall_patience > 0 && stall >= opt.stall_patience) {
-            res.status = Status::Stalled;
-            ++iter;
-            break;
-        }
+    } catch (...) {
+        /* The caller's buffer may be the one the line search writes trial
+         * points into: hand back the last accepted point before rethrowing.
+         * Best effort; the stream may be what failed. */
+        if (x != x_user)
+            cudaMemcpyAsync(x_user, x, nbytes, cudaMemcpyDeviceToDevice, stream);
+        cudaStreamSynchronize(stream);
+        throw;
     }
 
     if (!ginf_known) res.grad_inf = g_inf_norm(g);
-    /* Every value in res came back through a synchronised read, so the
-     * stream only needs waiting for when the point is still to be copied. */
-    if (x != x_user) {
+    if (x != x_user)
         FLASH_CUDA(cudaMemcpyAsync(x_user, x, nbytes, cudaMemcpyDeviceToDevice, stream));
-        FLASH_CUDA(cudaStreamSynchronize(stream));
-    }
+    /* Also without a copy: after a failed line search the last objective
+     * call may have left work queued. */
+    FLASH_CUDA(cudaStreamSynchronize(stream));
 
     res.iterations  = iter;
     res.evaluations = evals;
@@ -546,6 +573,7 @@ Result Solver::Impl::minimize(const Objective& fun, float* x_user) {
 size_t Solver::workspace_bytes(int n, const Options& options) {
     validate(options);
     if (n < 1) throw std::invalid_argument("flash_lbfgs: Solver needs n >= 1");
+    if (n > kMaxN) throw std::invalid_argument("flash_lbfgs: Solver needs n <= 2^30");
     if (options.fp16_history)
         throw std::invalid_argument("flash_lbfgs: Options::fp16_history is BatchedSolver only");
     Carver c;

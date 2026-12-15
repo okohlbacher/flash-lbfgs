@@ -197,6 +197,7 @@ private:
 struct CpuOptions {
     int    history = 8, max_iterations = 100, stall_patience = 5, max_linesearch = 10;
     double gtol = 1e-3, ftol = 1e-9, armijo_c1 = 1e-4, backtrack = 0.5, min_step = 1e-9;
+    bool   interpolate = false;
 };
 
 using CpuObjective = std::function<double(const std::vector<double>& x, std::vector<double>& g)>;
@@ -252,7 +253,15 @@ inline CpuResult cpu_lbfgs(const CpuObjective& fun, std::vector<double> x, const
             res.evaluated.push_back(xt);
             ft = fun(xt, gt);
             if (ft <= f + o.armijo_c1 * step * gtd) { ok = true; break; }
-            step *= o.backtrack;
+            if (o.interpolate) {
+                // minimiser of the quadratic through f(0), f'(0), f(step),
+                // clamped to [0.1, backtrack] * step; NaN: plain backtracking
+                const double tq = step * step * gtd / (2 * (f + step * gtd - ft));
+                step = (tq == tq) ? std::min(std::max(tq, 0.1 * step), o.backtrack * step)
+                                  : o.backtrack * step;
+            } else {
+                step *= o.backtrack;
+            }
             if (step < o.min_step) break;
         }
         if (!ok) { res.status = 3; break; }

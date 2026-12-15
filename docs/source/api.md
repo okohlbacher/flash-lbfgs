@@ -39,6 +39,8 @@ struct Options {
     float   backtrack      = 0.5f;
     int     max_linesearch = 10;
     float   min_step       = 1e-9f;
+    bool    interpolate    = false;
+    bool    restart_on_failure = false;
     TwoLoop two_loop       = TwoLoop::Auto;
     bool    fp16_history   = false;
 };
@@ -56,6 +58,8 @@ void validate(const Options&);   // throws std::invalid_argument
 | `backtrack` | step shrink factor after a rejected trial | (0, 1) |
 | `max_linesearch` | objective evaluations per line search | $\ge 1$ |
 | `min_step` | the line search gives up once $\alpha$ falls below this | $\ge 0$ |
+| `interpolate` | after a rejected trial at step $\alpha$, try the minimiser of the quadratic through $f(0)$, $f'(0)$, $f(\alpha)$, clamped to $[0.1\alpha, \text{backtrack}\cdot\alpha]$, instead of backtrack·$\alpha$ | |
+| `restart_on_failure` | when a line search fails with pairs in memory, drop them and search once along $-g$ before reporting `LineSearchFailed` | |
 | `two_loop` | `Solver` only: `Auto`, `Cooperative` or `Fused` (below) | |
 | `fp16_history` | `BatchedSolver` only: keep the $(s, y)$ pairs in IEEE half precision (below) | `Solver` rejects `true` |
 
@@ -65,6 +69,13 @@ larger ones. With a single-precision objective, values of `gtol` below about
 $10^{-5}$ × (the gradient's scale) are usually below the noise floor. Such runs end
 `Stalled` or `LineSearchFailed`, at the minimum as well as float allows.
 [The algorithm](algorithm.md) defines each rule exactly.
+
+`interpolate` and `restart_on_failure` make the line search sturdier. A run
+that would end `LineSearchFailed` with the defaults, because a trial is far
+too long or because a stored pair misleads the direction, then usually goes
+on to converge. Neither adds work to an evaluation; a restart costs the
+evaluations of one more search. They are off by default, so results with
+default options are unchanged.
 
 `fp16_history` halves the history's memory and the bytes every step of the
 two-loop recursion streams, the largest cost of a round once the problems are
@@ -113,10 +124,11 @@ class Error : public std::runtime_error;   // a CUDA or cuBLAS call failed
 class OutOfMemory : public Error;          // ... with an allocation failure
 ```
 
-Invalid arguments (bad `Options`, `n < 1`, a workspace too small or
-misaligned) throw `std::invalid_argument`. Exceptions thrown by your objective
-propagate out of `minimize()`/`solve()` unchanged, and the solver can be used
-again afterwards.
+Invalid arguments (bad `Options`, `n < 1` or $n > 2^{30}$, a workspace too
+small or misaligned) throw `std::invalid_argument`. Exceptions thrown by your
+objective propagate out of `minimize()`/`solve()` unchanged, and the solver
+can be used again afterwards. After an exception `Solver` leaves the last
+accepted point in `x`.
 
 ## Solver
 
@@ -158,13 +170,14 @@ called with a device point `x` (read-only, valid until the next call) and a
 device gradient buffer `g` of `n` floats. It writes $\nabla f(x)$ into `g` and
 returns f(x) on the host. It may leave its kernels queued on `stream` as long
 as `g` is complete when the work queued on `stream` is. `minimize` returns once
-the result is in `x`.
+the result is in `x` and `stream` is idle.
 
 **cuBLAS handle.** The solver's own dot products run in
 `CUBLAS_POINTER_MODE_DEVICE`, so their results stay on the GPU. A handle you
-pass in is bound to the solver's stream for the duration of `minimize`, and
-the objective may change its pointer mode freely: the solver sets its own mode
-again after every objective call. On return the handle has the stream and
+pass in is bound to the solver's stream for the duration of `minimize`. The
+objective runs with the pointer mode the handle had on entry and may change
+it freely: the solver sets its own mode again after every objective call.
+On return the handle has the stream and
 pointer mode it had on entry. Sharing a handle with your objective is
 therefore safe, and avoids creating a second one.
 

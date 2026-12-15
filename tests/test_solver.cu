@@ -185,25 +185,144 @@ TEST(options_are_validated) {
     bool threw = false;
     try { Solver s(0); } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
+    threw = false;
+    try { Solver::workspace_bytes((1 << 30) + 1); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    CHECK(Solver::workspace_bytes(1 << 30) > 0);
+}
+
+/* g = g0 + eps * (g - g0) */
+__global__ void k_shrink_change(float* g, const float* g0, float eps, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = g0[i] + eps * (g[i] - g0[i]);
+}
+
+// The gradient is wrong once, at the first trial point: it reports 1e-6 of
+// the true change from x0. The pair stored for that step then shows almost
+// no curvature, H stretches the next direction about 1e5-fold, and ten
+// halvings cannot bring the step back.
+class OnceWrongGradient : public Quadratic {
+public:
+    OnceWrongGradient() : Quadratic(200, 10.0f), g0_(200) {}
+    void fg(const float* x, float* g, float* f, cudaStream_t s) override {
+        Quadratic::fg(x, g, f, s);
+        if (calls == 0)
+            CUDA_OK(cudaMemcpyAsync(g0_.get(), g, n_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        if (calls == 1) k_shrink_change<<<(n_ + 255) / 256, 256, 0, s>>>(g, g0_.get(), 1e-6f, n_);
+    }
+
+private:
+    DeviceVec<float> g0_;
+};
+
+TEST(restart_and_interpolation_recover_from_a_bad_pair) {
+    {
+        OnceWrongGradient p;
+        const Result r = solve(p, Options());
+        CHECK_EQ(r.status, Status::LineSearchFailed);
+        CHECK_EQ(r.iterations, 1);
+    }
+    for (int which = 0; which < 2; ++which) {
+        OnceWrongGradient p;
+        Options o;
+        if (which == 0) o.restart_on_failure = true;
+        else            o.interpolate = true;
+        std::vector<float> x;
+        const Result r = solve(p, o, &x);
+        CHECK_MSG(r.status == Status::Converged, (which ? "interpolate: " : "restart: ") << to_string(r.status)
+                  << " after " << r.iterations << " iterations");
+        double err = 0;
+        for (int i = 0; i < p.n(); ++i) err = std::max(err, (double)std::fabs(x[i] - p.c_host[i]));
+        CHECK_MSG(err < 1e-3, "max |x - x*| = " << err);
+    }
+}
+
+// grad f with the wrong sign from evaluation `from` on
+class WrongGradientFrom : public Quadratic {
+public:
+    explicit WrongGradientFrom(int from) : Quadratic(100, 5.0f), from_(from) {}
+    void fg(const float* x, float* g, float* f, cudaStream_t s) override {
+        Quadratic::fg(x, g, f, s);
+        if (calls >= from_) k_scale<<<1, 128, 0, s>>>(g, -1.0f, n_);
+    }
+
+private:
+    int from_;
+};
+
+TEST(restart_drops_the_history_once) {
+    Options o;
+    o.two_loop = TwoLoop::Fused;
+    o.restart_on_failure = true;
+    {   // no history at the first iteration: nothing to drop
+        WrongGradientFrom p(0);
+        const Result r = solve(p, o);
+        CHECK_EQ(r.status, Status::LineSearchFailed);
+        CHECK_EQ(r.evaluations, 1 + o.max_linesearch);
+    }
+    // Uphill once the gradient turns: the search with history fails, the one
+    // along -g fails too, and then the run ends.
+    WrongGradientFrom a(2), b(2);
+    o.restart_on_failure = false;
+    const Result ra = solve(a, o);
+    o.restart_on_failure = true;
+    const Result rb = solve(b, o);
+    CHECK_EQ(ra.status, Status::LineSearchFailed);
+    CHECK_EQ(rb.status, Status::LineSearchFailed);
+    CHECK(ra.iterations >= 1);
+    CHECK_EQ(rb.iterations, ra.iterations);
+    CHECK_EQ(rb.evaluations, ra.evaluations + o.max_linesearch);
+}
+
+__global__ void k_fill_nan(float* g, int n, int every) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && i % every == 0) g[i] = __int_as_float(0x7fffffff);
+}
+
+// A NaN in the gradient must not pass for convergence.
+class NanGradient : public Quadratic {
+public:
+    explicit NanGradient(int every) : Quadratic(100, 5.0f), every_(every) {}
+    void fg(const float* x, float* g, float* f, cudaStream_t s) override {
+        Quadratic::fg(x, g, f, s);
+        k_fill_nan<<<1, 128, 0, s>>>(g, n_, every_);
+    }
+
+private:
+    int every_;
+};
+
+TEST(nan_gradient_is_not_convergence) {
+    for (int every : {1, 7, 1000}) {   // all, some, only g[0]
+        NanGradient p(every);
+        const Result r = solve(p, Options());
+        CHECK_MSG(r.status != Status::Converged, "NaN in every " << every << "th entry");
+    }
 }
 
 TEST(iterates_follow_the_fp64_algorithm) {
     // The first evaluated points of the GPU solver and of the CPU reference
     // (same algorithm, float64) agree to float rounding. A wrong two-loop,
     // gamma, guard or step rule would separate them at the first iteration
-    // that uses it.
+    // that uses it. With interpolation over 6 iterations only: the float32
+    // and float64 paths drift apart by ~1e-5 by the eighth evaluation, and an
+    // interpolated step, computed from f(alpha), amplifies that drift.
+    for (bool interp : {false, true})
     for (TwoLoop mode : {TwoLoop::Cooperative, TwoLoop::Fused}) {
+        const int its = interp ? 6 : 12;
         Rosenbrock p(40);
         Recorder rec{p, {}};
         Options o;
-        o.max_iterations = 12;
+        o.max_iterations = its;
         o.two_loop = mode;
+        o.interpolate = interp;
         DeviceVec<float> x(p.start());
         Solver solver(p.n(), o);
         const Result r = solver.minimize(std::ref(rec), x.get());
 
         CpuOptions co;
-        co.max_iterations = 12;
+        co.max_iterations = its;
+        co.interpolate = interp;
         auto cpu_f = [](const std::vector<double>& x, std::vector<double>& g) {
             double f = 0;
             for (size_t k = 0; 2 * k + 1 < x.size(); ++k) {
@@ -219,6 +338,7 @@ TEST(iterates_follow_the_fp64_algorithm) {
         const CpuResult c = cpu_lbfgs(cpu_f, x0, co);
         CHECK_EQ(r.iterations, c.iterations);
         CHECK_EQ((size_t)r.evaluations, c.evaluated.size());
+        if (interp) CHECK(r.evaluations > r.iterations + 1);   // an interpolated step was taken
         const size_t k = std::min(rec.points.size(), c.evaluated.size());
         double worst = 0;
         for (size_t e = 0; e < k; ++e)
@@ -354,6 +474,63 @@ TEST(objective_exceptions_propagate) {
     DeviceVec<float> x2(p.start());
     const Result r = solver.minimize(bind(p), x2.get());
     CHECK(r.iterations > 0);
+}
+
+TEST(exception_leaves_the_last_accepted_point) {
+    // After one accepted step the caller's buffer is the one the line search
+    // writes trial points into. An objective that throws during the second
+    // line search must still leave the accepted point in x.
+    Rosenbrock p(10);
+    Options o;
+    o.two_loop = TwoLoop::Fused;        // bitwise reproducible
+    o.max_iterations = 1;
+    DeviceVec<float> x1(p.start());
+    Solver one(p.n(), o);
+    const Result r1 = one.minimize(bind(p), x1.get());
+    CHECK_EQ(r1.iterations, 1);
+
+    o.max_iterations = 100;
+    DeviceVec<float> x(p.start());
+    Solver solver(p.n(), o);
+    int calls = 0;
+    bool caught = false;
+    try {
+        solver.minimize([&](const float* xx, float* g, cudaStream_t s) {
+            if (++calls == r1.evaluations + 1) throw std::runtime_error("boom");
+            return p(xx, g, s);
+        }, x.get());
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(bitwise_equal(x.download(), x1.download()));
+}
+
+TEST(objective_runs_in_the_callers_pointer_mode) {
+    for (cublasPointerMode_t mode : {CUBLAS_POINTER_MODE_HOST, CUBLAS_POINTER_MODE_DEVICE}) {
+        cublasHandle_t h;
+        CHECK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS);
+        cublasSetPointerMode(h, mode);
+        Rosenbrock p(100);
+        DeviceVec<float> x(p.start());
+        int calls = 0, other = 0;
+        {
+            Solver solver(p.n(), Options(), nullptr, h);
+            solver.minimize([&](const float* xx, float* g, cudaStream_t s) {
+                cublasPointerMode_t seen;
+                cublasGetPointerMode(h, &seen);
+                ++calls;
+                if (seen != mode) ++other;
+                return p(xx, g, s);
+            }, x.get());
+        }
+        CHECK(calls > 2);
+        CHECK_EQ(other, 0);
+        cublasPointerMode_t after;
+        cublasGetPointerMode(h, &after);
+        CHECK(after == mode);
+        cublasDestroy(h);
+    }
 }
 
 TEST(concurrent_solvers_on_separate_streams) {

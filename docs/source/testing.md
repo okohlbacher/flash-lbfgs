@@ -108,20 +108,32 @@ With the Cooperative path the iteration counts vary slightly from run to run
     `min_step` cuts the search short.
   - `Stalled`, through an objective that rounds to a constant; with
     `stall_patience = 0` the same run goes to the cap instead.
+  - A NaN in the gradient, in every entry or only some, never ends
+    `Converged`.
+- **Line-search options.** An objective whose gradient is wrong once leaves
+  a pair that stretches the next direction about $10^5$-fold: with the
+  defaults the run ends `LineSearchFailed` after one step; with
+  `restart_on_failure` or with `interpolate` it converges to the minimiser. A
+  restart happens at most once per failure, and not without stored pairs.
 - **The path of the iterates.** `tests/problems.cuh` has an fp64 CPU
   implementation of [the algorithm](algorithm.md), written from its
   description rather than from the GPU code. On Rosenbrock, the first 12
   iterations' evaluated points of the GPU solver match it to 1e-4 relative,
   for both two-loop variants, with the same iteration and evaluation counts. A
   wrong two-loop, $\gamma$, guard or step rule would separate them at the first
-  iteration that uses it.
+  iteration that uses it. With `interpolate`, the same over 6 iterations, which
+  include an interpolated step (further out the float32 and float64 paths
+  drift apart, and an interpolated step, computed from f, amplifies the
+  drift).
 - **Two-loop variants.** Cooperative and Fused converge to the same point at
   n = 100, 5 000 and 200 000. Fused is bitwise reproducible.
 - **Interfaces.** A caller workspace gives the same bits as an owned one, and
   one byte too few is rejected. A solver is reusable. A shared cuBLAS handle
-  gets its stream and pointer mode back, and the objective may use it in any
-  mode. Exceptions from the objective propagate, and the solver works
-  afterwards. Invalid `Options` are rejected.
+  gets its stream and pointer mode back, the objective sees the pointer mode
+  the handle had on entry, and it may use the handle in any mode. Exceptions
+  from the objective propagate, leave the last accepted point in x bit for
+  bit, and the solver works afterwards. Invalid `Options` and $n > 2^{30}$ are
+  rejected.
 - **Concurrency.** Four threads, each with its own stream and solver,
   reproduce the sequential results bit for bit.
 
@@ -154,7 +166,14 @@ slots.
   that keeps per-slot state stays consistent through `move()`. A fused
   objective kernel with a per-problem minimiser recovers every minimiser, and
   the same objective written as one matrix (`gather_x`, `scatter_g`) gives the
-  same bits. Exceptions propagate.
+  same bits. Exceptions propagate. $n > 2^{30}$ is rejected.
+- **Line-search options.** With `interpolate`, `restart_on_failure` or both,
+  run to the noise floor, every problem's f matches `Solver`'s with the same
+  options to $10^{-5}$ relative (observed: $\le 1.2 \times 10^{-7}$). On the
+  once-wrong gradient above, the defaults end every problem
+  `LineSearchFailed` and either option makes every problem converge.
+- **NaN gradient.** An all-NaN gradient ends `LineSearchFailed`, never
+  `Converged`, and `grad_inf` reports the NaN.
 - **fp16 history.** Every problem reaches the float32 run's f to $10^{-4}$
   relative (observed: $4 \times 10^{-6}$), the iterates do differ (the option is in
   effect), the workspace shrinks by half the history, and `Solver` rejects

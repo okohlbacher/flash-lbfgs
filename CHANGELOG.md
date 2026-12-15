@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.2
+
+Sturdier line search, and fixes.
+
+- `Options::interpolate` (off by default): after a rejected trial, the next
+  step is the minimiser of the quadratic through f(0), f'(0) and the trial,
+  clamped to [0.1, `backtrack`] times the step.
+- `Options::restart_on_failure` (off by default): a line search that fails
+  with correction pairs stored drops them and searches once along -g before
+  the run ends `LineSearchFailed`.
+- The new fields change the layout of `Options`: rebuild everything that
+  includes the headers.
+- Fix: `BatchedSolver` reported `Converged` for a gradient that is NaN (the
+  max-norm reduction dropped the NaN). It now reports the NaN in `grad_inf`
+  and goes on to `LineSearchFailed`.
+- Fix: `Solver` ran the objective in device pointer mode on a shared cuBLAS
+  handle; the objective now sees the mode the handle had on entry.
+- Fix: when the objective throws, `Solver` leaves the last accepted point in
+  `x` (it could hold the rejected trial point).
+- `Solver::minimize` returns with the stream idle, also after
+  `LineSearchFailed`.
+- Both solvers reject n > 2^30, where the kernels' int indices could
+  overflow.
+
 ## 0.1.1
 
 Faster batched kernels for `BatchedSolver`, and the API change they need.

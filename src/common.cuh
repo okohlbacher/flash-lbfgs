@@ -39,6 +39,22 @@ inline void check_cublas(cublasStatus_t s, const char* what, int line) {
 // After a batch of kernel launches: report a failed launch.
 #define FLASH_LAUNCHED() ::flash_lbfgs::detail::check_cuda(cudaGetLastError(), "kernel launch", __LINE__)
 
+// Largest n either solver accepts: it keeps every grid-stride index, and
+// n + 3 for the padded row length, inside int.
+constexpr int kMaxN = 1 << 30;
+
+// The step to try after trial step t was rejected with objective f_t; f0 and
+// gtd (< 0) are f and its directional derivative at t = 0. Without
+// Options::interpolate, backtrack * t. With it, the minimiser of the
+// quadratic through f(0), f'(0), f(t), clamped to [0.1 t, backtrack * t]; a
+// NaN f_t gives backtrack * t, an infinite one 0.1 t.
+inline float next_step(const Options& o, float t, float f0, float gtd, float f_t) {
+    if (!o.interpolate) return t * o.backtrack;
+    const float tq = -gtd * t * t / (2.0f * (f_t - f0 - gtd * t));
+    if (!(tq >= 0.1f * t)) return (tq == tq) ? 0.1f * t : t * o.backtrack;
+    return tq < o.backtrack * t ? tq : o.backtrack * t;
+}
+
 constexpr size_t kAlign = 256;
 
 inline size_t align_up(size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }

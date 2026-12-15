@@ -34,13 +34,17 @@ for k = 0, 1, ...:
     d = -H g                           (two-loop recursion, below)
     if not (g.d < 0):                  d = -g          (not a descent direction)
 
-    alpha = min(1, 1 / (||g||_inf + 1e-12))   if k == 0, else 1
+    alpha = min(1, 1 / (||g||_inf + 1e-12))   if k == 0 or restarted, else 1
     repeat up to max_linesearch times:
         x_t = x + alpha d;  evaluate f(x_t), g(x_t)
         if f(x_t) <= f(x) + armijo_c1 * alpha * (g.d):  accept, leave the loop
-        alpha = backtrack * alpha
+        alpha = backtrack * alpha      (with interpolate: see below)
         if alpha < min_step:  leave the loop
-    if no trial was accepted:          stop: LineSearchFailed   (x unchanged)
+    if no trial was accepted:
+        if restart_on_failure and pairs are stored and not restarted:
+            drop every pair; restarted = true; start iteration k again
+        else:                          stop: LineSearchFailed   (x unchanged)
+    restarted = false
 
     s = x_t - x;  y = g(x_t) - g(x)
     rho = 1/(y.s) if y.s > 1e-12, else 0            (curvature guard)
@@ -87,7 +91,7 @@ direction instead.
 | `Converged` | $\lVert g \rVert_\infty \le$ `gtol`, checked before each new direction | the requested accuracy was reached |
 | `MaxIterations` | `max_iterations` steps accepted | the budget ran out first |
 | `Stalled` | `stall_patience` consecutive steps that changed f by at most `ftol`·($\lvert f \rvert + 1$) | f stopped moving: the objective's rounding floor |
-| `LineSearchFailed` | no trial in `max_linesearch` evaluations, or before $\alpha <$ `min_step`, satisfied Armijo | at the noise floor, or a gradient inconsistent with f |
+| `LineSearchFailed` | no trial in `max_linesearch` evaluations, or before $\alpha <$ `min_step`, satisfied Armijo (with `restart_on_failure`: also not in the search along $-g$ that follows) | at the noise floor, or a gradient inconsistent with f |
 
 `gtol` measures the gradient in the infinity norm, which does not grow with
 the dimension. With a float32 objective, $\lVert \nabla f \rVert_\infty$ cannot get much below
@@ -98,12 +102,32 @@ float64 minima to about 1e-6 relative (see [testing](testing.md)).
 `LineSearchFailed` far from that floor, at the first iteration or with a
 large $\lVert \nabla f \rVert_\infty$, usually means the gradient does not match f.
 
+### Optional line-search rules
+
+Both are off by default, and both solvers implement them.
+
+**Interpolation** (`Options::interpolate`). A rejected trial at step $\alpha$
+gives $f(\alpha)$ in addition to $f(0)$ and $f'(0) = g \cdot d$. The next step is
+then the minimiser of the quadratic through the three,
+$\alpha^2 f'(0) / \bigl(2 (f(0) + \alpha f'(0) - f(\alpha))\bigr)$, clamped to
+$[0.1\alpha, \text{backtrack} \cdot \alpha]$. A NaN $f(\alpha)$ gives
+$\text{backtrack} \cdot \alpha$, an infinite one $0.1\alpha$. It reaches an
+acceptable step in fewer evaluations when the first trial is far too long.
+
+**Restart** (`Options::restart_on_failure`). A line search that fails while
+correction pairs are stored drops them and searches once more along $-g$,
+from the scaled first step below. Only if that fails too does the run end
+`LineSearchFailed`. Without it, one pair with misleading curvature (from a
+noisy gradient, say) can end a run far from the minimum. A restart does not
+count as an iteration; its evaluations count in `Result::evaluations`.
+
 ### The first step
 
 On the first iteration there is no curvature information and $d = -g$, whose
 length can be anything. The first trial step is therefore scaled to move no
-coordinate by more than 1: $\alpha = \min(1, 1/\lVert g \rVert_\infty)$. Every later iteration tries
-the unit step first, which is the natural step of a quasi-Newton direction.
+coordinate by more than 1: $\alpha = \min(1, 1/\lVert g \rVert_\infty)$. The search along $-g$
+after a restart starts the same way. Every other iteration tries the unit
+step first, which is the natural step of a quasi-Newton direction.
 
 ## What runs where
 

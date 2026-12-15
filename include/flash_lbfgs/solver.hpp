@@ -57,17 +57,18 @@ public:
     Solver& operator=(const Solver&) = delete;
 
     // Minimise from the starting point in `x` (device, n floats), which
-    // receives the last accepted point. Returns once that point is in x.
-    // Whatever wrote x0 must be complete or ordered before `stream` (note
-    // that a non-blocking stream does not wait for the legacy default stream,
-    // and that cudaMemcpy from pageable memory may return before the copy
-    // lands).
+    // receives the last accepted point. Returns once that point is in x and
+    // `stream` is idle. Whatever wrote x0 must be complete or ordered before
+    // `stream` (note that a non-blocking stream does not wait for the legacy
+    // default stream, and that cudaMemcpy from pageable memory may return
+    // before the copy lands).
     //
     // A shared cuBLAS handle is left with the stream and pointer mode it had.
     // While the objective runs, the handle is bound to the solver's stream
-    // and the objective may set any pointer mode: the solver sets its own
-    // after each call. Throws Error (or OutOfMemory) when a CUDA or cuBLAS
-    // call fails; exceptions from the objective propagate unchanged.
+    // and has the pointer mode it had on entry; the objective may change it,
+    // and the solver sets its own after each call. Throws Error (or
+    // OutOfMemory) when a CUDA or cuBLAS call fails; exceptions from the
+    // objective propagate unchanged, with the last accepted point in x.
     Result minimize(const Objective& objective, float* x);
 
     int            size() const noexcept;

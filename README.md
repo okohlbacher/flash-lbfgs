@@ -62,12 +62,11 @@ To use the library from your own CMake project, either install it and use
 `find_package`, or pull it in as a subproject:
 
 ```cmake
-find_package(flash_lbfgs 0.1.1 REQUIRED)             # an installed copy
+find_package(flash_lbfgs REQUIRED)             # an installed copy
 # or
 include(FetchContent)
 FetchContent_Declare(flash_lbfgs
-  GIT_REPOSITORY https://github.com/okohlbacher/flash-lbfgs.git
-  GIT_TAG v0.1.1)
+  GIT_REPOSITORY https://github.com/okohlbacher/flash-lbfgs.git)
 FetchContent_MakeAvailable(flash_lbfgs)
 
 target_link_libraries(my_target PRIVATE flash_lbfgs::flash_lbfgs)

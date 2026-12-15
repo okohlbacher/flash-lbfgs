@@ -366,6 +366,7 @@ struct SlotState {
     Status status = Status::MaxIterations;
     int    iter = 0, ls = 0, stall = 0, head = 0, count = 0, evals = 0;
     int    bank = 0;          /* see SlotTable::bank */
+    bool   restarted = false; /* searching along -g after a failed line search */
     float  step = 0.0f, f_cur = 0.0f, gtd = 0.0f, ginf = 0.0f;
 };
 
@@ -652,6 +653,7 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 const float f_prev = z.f_cur;
                 z.f_cur = f;
                 ++z.iter;
+                z.restarted = false;
                 z.ginf_known = false;
                 if (fabsf(f_prev - z.f_cur) <= opt.ftol * (fabsf(z.f_cur) + 1.0f)) ++z.stall;
                 else                                                                z.stall = 0;
@@ -665,12 +667,20 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                     add(need_dir, s);
                 }
             } else {
-                z.step *= opt.backtrack;
+                z.step = next_step(opt, z.step, z.f_cur, z.gtd, f);
                 ++z.ls;
-                if (z.step < opt.min_step || z.ls >= opt.max_linesearch)
-                    finish(finished, s, Status::LineSearchFailed);
-                else
+                if (z.step < opt.min_step || z.ls >= opt.max_linesearch) {
+                    if (opt.restart_on_failure && z.count > 0 && !z.restarted) {
+                        z.count = 0;            /* forget the history, retry along -g */
+                        z.head = 0;
+                        z.restarted = true;
+                        add(need_dir, s);
+                    } else {
+                        finish(finished, s, Status::LineSearchFailed);
+                    }
+                } else {
                     add(trial, s);
+                }
             }
         }
 
@@ -715,7 +725,8 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 const int s = need_dir.slot[e];
                 SlotState& z = st[s];
                 const float* sc = h_scr + (size_t)s * sw;
-                const float gg = sc[2 * m], ginf = sc[2 * m + 1];
+                const float gg = sc[2 * m];
+                const float ginf = (gg == gg) ? sc[2 * m + 1] : gg;   /* fmaxf drops a NaN, the sum keeps it */
                 z.ginf = ginf;
                 z.ginf_known = true;
                 if (ginf <= opt.gtol) { finish(finished, s, Status::Converged); continue; }
@@ -723,7 +734,9 @@ BatchStats BatchedSolver::Impl::solve(BatchObjective& obj, int problems) {
                 const bool fb = !(gtd < 0.0f);
                 if (fb) { add(fallback, s); gtd = -gg; }
                 z.gtd  = gtd;
-                z.step = (z.iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
+                /* restarted implies count == 0, so a slot whose trial point
+                 * the two-loop wrote always has the unit step */
+                z.step = (z.iter == 0 || z.restarted) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
                 z.ls   = 0;
                 if (z.count == 0 || fb) add(trial, s);
             }
@@ -798,8 +811,8 @@ size_t BatchedSolver::workspace_bytes(int n, int slots, const Options& options) 
     if (slots < 1 || slots > kMaxSlots)
         throw std::invalid_argument("flash_lbfgs: BatchedSolver needs 1 <= slots <= " +
                                     std::to_string(kMaxSlots));
-    if (n > INT32_MAX - 3)
-        throw std::invalid_argument("flash_lbfgs: n exceeds the kernels' index range");
+    if (n > kMaxN)
+        throw std::invalid_argument("flash_lbfgs: BatchedSolver needs n <= 2^30");
     Carver c;
     carve(c, padded_size(n), slots, options.history, options.fp16_history);
     return c.used();

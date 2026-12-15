@@ -484,4 +484,114 @@ TEST(batched_objective_exceptions_propagate) {
     CHECK_EQ(st.converged, 10);
 }
 
+TEST(batched_dimension_is_limited_to_2_to_the_30) {
+    bool threw = false;
+    try { BatchedSolver::workspace_bytes((1 << 30) + 1, 1); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    CHECK(BatchedSolver::workspace_bytes(1 << 30, 1) > 0);
+}
+
+// g = g0 + eps * (g - g0), g0 the gradient of k_batch_quadratic at x = 0
+__global__ void k_shrink_change(float* g, int p, int n, float eps) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float g0 = (1.0f + 0.01f * (float)i) * (0.0f - sinf((float)(p + i)));
+        g[i] = g0 + eps * (g[i] - g0);
+    }
+}
+
+// Each problem's gradient is wrong once, at its first trial point: it
+// reports 1e-6 of the true change from x0. The pair stored for that step
+// shows almost no curvature, H stretches the next direction about 1e5-fold,
+// and ten halvings cannot bring the step back.
+struct OnceWrongGradientBatch : QuadraticBatch {
+    std::vector<int> evals;
+    OnceWrongGradientBatch(int n_, int slots, int problems)
+        : QuadraticBatch(n_, slots, problems), evals(problems, 0) {}
+    void evaluate(const Batch& b, float* f, cudaStream_t s) override {
+        QuadraticBatch::evaluate(b, f, s);
+        for (int e = 0; e < b.size; ++e)
+            if (evals[b.problem[e]]++ == 1) k_shrink_change<<<1, 256, 0, s>>>(b.g[e], b.problem[e], b.n, 1e-6f);
+    }
+};
+
+TEST(batched_restart_and_interpolation_recover_from_a_bad_pair) {
+    const int n = 301, slots = 3, P = 7;
+    {
+        OnceWrongGradientBatch obj(n, slots, P);
+        const BatchStats st = BatchedSolver(n, slots, Options()).solve(obj, P);
+        CHECK_EQ(st.line_search_failed, P);
+        CHECK_EQ(st.iterations, P);   // one accepted step each
+    }
+    for (int which = 0; which < 2; ++which) {
+        OnceWrongGradientBatch obj(n, slots, P);
+        Options o;
+        if (which == 0) o.restart_on_failure = true;
+        else            o.interpolate = true;
+        const BatchStats st = BatchedSolver(n, slots, o).solve(obj, P);
+        CHECK_MSG(st.converged == P, (which ? "interpolate: " : "restart: ") << st.converged << " of " << P
+                  << " converged, " << st.line_search_failed << " line searches failed");
+        double worst = 0;
+        for (auto& kv : obj.solutions)
+            for (int i = 0; i < n; ++i)
+                worst = std::max(worst, std::fabs(kv.second[i] - std::sin((double)(kv.first + i))));
+        CHECK_MSG(worst < 1e-3, "max |x - x*| = " << worst);
+    }
+}
+
+// With interpolation, restarts or both, every problem still reaches the
+// minimum Solver reaches with the same options (run to the float32 noise
+// floor, as in batched_matches_single_on_minpack2).
+TEST(batched_line_search_options_match_single) {
+    for (int which = 0; which < 3; ++which) {
+        Options o;
+        o.gtol = 1e-6f;
+        o.max_iterations = 5000;
+        o.interpolate = which != 1;
+        o.restart_on_failure = which != 0;
+        Minpack2Batch obj(48, mixed_set());
+        BatchedSolver solver(obj.n, 5, o);
+        const BatchStats st = solver.solve(obj, obj.count());
+        check_bookkeeping(obj, st);
+        double worst = 0;
+        for (int p = 0; p < obj.count(); ++p) {
+            std::vector<float> x;
+            const Result r = solve_single(obj.probs[p], o, &x);
+            const double scale = std::max(std::fabs((double)r.f), 0.1);
+            worst = std::max(worst, std::fabs((double)obj.res[p].f - r.f) / scale);
+        }
+        std::printf("    interpolate %d, restart %d: worst relative difference in f %.2e\n",
+                    (int)o.interpolate, (int)o.restart_on_failure, worst);
+        CHECK(worst < 1e-5);
+    }
+}
+
+TEST(batched_nan_gradient_is_not_convergence) {
+    // fmaxf drops a NaN, so ||g||_inf of an all-NaN gradient came out 0: it
+    // must not be reported as Converged.
+    struct NanBatch : BatchObjective {
+        std::vector<Result> res;
+        explicit NanBatch(int problems) : res(problems) {}
+        void evaluate(const Batch& b, float* f, cudaStream_t s) override {
+            for (int e = 0; e < b.size; ++e)   // 0xFFFFFFFF: NaN; the padding stays zero
+                CUDA_OK(cudaMemsetAsync(b.g[e], 0xFF, (size_t)b.n * sizeof(float), s));
+            CUDA_OK(cudaMemsetAsync(f, 0, (size_t)b.size * sizeof(float), s));
+        }
+        void finalize(const Batch& b, const Result* r, cudaStream_t) override {
+            for (int e = 0; e < b.size; ++e) res[b.problem[e]] = r[e];
+        }
+    };
+    for (bool restart : {false, true}) {
+        Options o;
+        o.restart_on_failure = restart;
+        NanBatch obj(4);
+        BatchedSolver solver(301, 3, o);
+        const BatchStats st = solver.solve(obj, 4);
+        CHECK_EQ(st.converged, 0);
+        for (const Result& r : obj.res) {
+            CHECK(r.status == Status::LineSearchFailed);
+            CHECK(r.grad_inf != r.grad_inf);   // reported as NaN
+        }
+    }
+}
+
 CHECK_MAIN()
